@@ -12,11 +12,12 @@ export function buildTunnelCommand(commandSet: number, commandId: number, payloa
 
 export function buildTunneledRequest(receiver: number, commandSet: number, commandId: number,
   payload: Uint8Array, innerSequence: number, outerSequence: number,
-  trailerPrefix: Uint8Array = OBSERVED_TRAILER_PREFIX): Uint8Array {
+  trailerPrefix: Uint8Array = OBSERVED_TRAILER_PREFIX, flags: number = 0x40): Uint8Array {
   if (!isU16(innerSequence) || !isU16(outerSequence) || trailerPrefix.length !== 5) {
     throw new Error('Invalid sequence or routing trailer prefix');
   }
-  const inner = encodeDumlFrame(2, receiver, innerSequence, 0x40, commandSet, commandId, payload);
+  if (flags !== 0 && flags !== 0x40) throw new Error('Unsupported tunneled request flags');
+  const inner = encodeDumlFrame(2, receiver, innerSequence, flags, commandSet, commandId, payload);
   const outerSequenceBytes = new Uint8Array(2);
   writeU16LE(outerSequenceBytes, 0, outerSequence);
   const trailer = concatBytes(trailerPrefix, outerSequenceBytes, TRAILER_SUFFIX);

@@ -4,9 +4,9 @@ export const SEARCH_PICTURE_WAIT_MS: number = 15000;
 export const SEARCH_PICTURE_STABLE_MS: number = 500;
 
 export class SubjectSearchFrameUnavailable extends Error {
-  readonly reason: 'readback_timeout' | 'decoder_changed' | 'decoder_unready';
+  readonly reason: 'readback_timeout' | 'decoder_changed' | 'decoder_unready' | 'image_timeout' | 'candidate_unmatched';
 
-  constructor(reason: 'readback_timeout' | 'decoder_changed' | 'decoder_unready', message: string) {
+  constructor(reason: 'readback_timeout' | 'decoder_changed' | 'decoder_unready' | 'image_timeout' | 'candidate_unmatched', message: string) {
     super(message);
     this.name = 'SubjectSearchFrameUnavailable';
     this.reason = reason;

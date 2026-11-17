@@ -225,6 +225,67 @@ test('repeated typed readback timeouts share one picture budget and never add a 
   });
 });
 
+test('candidate telemetry mismatch retries the same view and reaches confirmation without another turn',async()=>{
+  let attempts=0;
+  const f=await fixture({readFrame:async({flags})=>{
+    if(flags.centerAt===undefined)return;
+    if(++attempts===1)throw unavailable('candidate_unmatched');
+  }});
+  await replay(f,async()=>{
+    const result=await f.c.runCloudVoiceRequest('环绕黑衣男生');
+    assert.equal(result.confirmationRequired,true);
+    assert.equal(attempts,2);
+    assert.deepEqual(turns(f).map(e=>[e.direction,e.seconds]),[['turn_left',2]]);
+    assert.deepEqual(selections(f).map(e=>e.command.subjectId),[23]);
+    assert.equal(f.c.groundDolly.snapshot().stage,'confirm');
+    assert.equal(f.events.some(e=>e.kind==='execute'&&e.command.action==='circle'),false);
+    assert.equal(f.events.filter(e=>e.kind==='cloud'&&e.purpose==='subject_selection').length,1,
+      'the unpaired observation must never be sent to the model');
+    assert.ok(f.events.some(e=>e.kind==='log'&&/本轮观察待重取，原因=candidate_unmatched/.test(e.message)));
+  });
+});
+
+test('persistent candidate mismatches expire one 15s picture budget without turning or selecting again',async()=>{
+  let attempts=0,firstFailure;
+  const f=await fixture({readFrame:async({flags})=>{
+    if(flags.centerAt===undefined)return;
+    attempts++;firstFailure??=Date.now();throw unavailable('candidate_unmatched');
+  }});
+  await replay(f,async()=>{
+    await assert.rejects(f.c.runCloudVoiceRequest('环绕黑衣男生'));
+    const elapsed=Date.now()-firstFailure;
+    assert.ok(attempts>1,'a temporary candidate pairing gap is retried on this heading');
+    assert.ok(elapsed>=15000,'transient candidate gaps get the existing recovery allowance');
+    assert.ok(elapsed<=15100,'repeated mismatches cannot renew the first recovery deadline');
+    assert.equal(turns(f).length,1);
+    assert.equal(selections(f).length,0);
+    assert.equal(f.events.some(e=>e.kind==='cloud'&&e.purpose==='subject_selection'),false);
+    assert.equal(f.c.flight.snapshot().movementActive,false);
+    assert.equal(f.c.groundDolly.snapshot().stage,'failed');
+  });
+});
+
+test('cancelling candidate-pair recovery prevents a later retry from selecting or starting a task',async()=>{
+  let attempts=0,cancelled=false;
+  const f=await fixture({readFrame:async({flags})=>{
+    if(flags.centerAt===undefined)return;
+    if(++attempts===1){flags.mismatchAt=Date.now();throw unavailable('candidate_unmatched');}
+  },onAdvance:(now,{c,flags})=>{
+    if(cancelled||flags.mismatchAt===undefined||now-flags.mismatchAt<200)return;
+    cancelled=true;c.cancelAgentAction();
+  }});
+  await replay(f,async()=>{
+    await assert.rejects(f.c.runCloudVoiceRequest('环绕黑衣男生'));
+    assert.equal(cancelled,true);
+    assert.equal(attempts,1,'cancellation ends the pending recovery before the next capture');
+    assert.equal(turns(f).length,1);
+    assert.equal(selections(f).length,0);
+    assert.equal(f.events.some(e=>e.kind==='cloud'&&e.purpose==='subject_selection'),false);
+    assert.equal(f.events.some(e=>e.kind==='execute'&&e.command.action==='circle'),false);
+    assert.equal(f.c.flight.snapshot().movementActive,false);
+  });
+});
+
 test('plain frame faults remain fatal and cannot be classified by their error text',async()=>{
   let attempts=0;
   const f=await fixture({readFrame:async({flags})=>{

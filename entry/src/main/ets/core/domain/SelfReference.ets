@@ -1,4 +1,5 @@
 import { AgentObservation } from './AgentAction';
+import { SELF_LABEL } from './ReferenceCircle';
 
 // This only routes a reference; the model still classifies the requested action.
 export function isSelfSubjectRequest(description: string): boolean {
@@ -12,7 +13,15 @@ export function isSelfSubjectRequest(description: string): boolean {
   return /(?:拍|跟随|跟着|围着|锁定|切换到)我(?!的|们|朋友|同事|家人|附近|(?:身|旁|前|后|左|右|对)(?:边|侧|面|前|后|旁))/.test(text);
 }
 
+// A frozen roster label wins. The first-person regex below is only a safety net for the
+// case where the cloud classified the action but omitted the label; the cloud now owns
+// that mapping (小袁 is the user), so this path should stay dormant in normal use.
+export function referenceLabelFor(observation: AgentObservation, description: string): string | undefined {
+  if (observation.purpose !== 'subject_selection' || observation.frame === undefined) return undefined;
+  if (observation.referenceLabel !== undefined) return observation.referenceLabel;
+  return isSelfSubjectRequest(description) ? SELF_LABEL : undefined;
+}
+
 export function needsSelfReference(observation: AgentObservation, description: string): boolean {
-  return observation.purpose === 'subject_selection' && observation.frame !== undefined &&
-    isSelfSubjectRequest(description);
+  return referenceLabelFor(observation, description) !== undefined;
 }

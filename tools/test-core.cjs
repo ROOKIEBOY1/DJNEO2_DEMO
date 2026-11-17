@@ -13,7 +13,17 @@ Module._load = function (name, parent, main) {
       assertTrue: () => assert.equal(value, true), assertFalse: () => assert.equal(value, false),
       assertUndefined: () => assert.equal(value, undefined) })
   };
-  if (name.startsWith('@kit.')) return global.__neoKits?.[name] || { hilog: { info() {}, warn() {}, error() {} } };
+  if (name.startsWith('@kit.')) return global.__neoKits?.[name] || {
+    hilog: { info() {}, warn() {}, error() {} },
+    util: { Base64Helper: class {
+      encodeToStringSync(bytes) { return Buffer.from(bytes).toString('base64'); }
+      decodeSync(text) { return new Uint8Array(Buffer.from(text, 'base64')); }
+    } }
+  };
+  if (name.startsWith('@hms.ai.face.')) return global.__neoKits?.[name] || { __esModule: true, default: {
+    init: async () => true, release: async () => {}, detect: async () => [],
+    compareFaces: async () => ({ isSamePerson: false, similarity: 0 })
+  } };
   return originalLoad.call(this, name, parent, main);
 };
 require.extensions['.ets'] = (module, filename) => {

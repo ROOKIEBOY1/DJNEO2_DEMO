@@ -8,6 +8,7 @@ export interface SubjectTaskSnapshot {
   subjectId?: number;
   plan?: AgentAction;
   active: boolean;
+  manualSelectionRequired?: boolean;
 }
 
 export interface SubjectTaskPort {
@@ -23,6 +24,8 @@ export class SubjectTaskWorkflow {
   private message: string = '';
   private entry: 'ground' | 'hover' = 'ground';
   private epoch: number = 0;
+  private reselectionEpoch: number = 0;
+  private manualSelectionRequired: boolean = false;
   private plan?: AgentAction;
   private host?: SubjectTaskPort;
   private selection: SubjectSelectionWorkflow;
@@ -35,8 +38,10 @@ export class SubjectTaskWorkflow {
 
   snapshot(): SubjectTaskSnapshot {
     const target = this.selection.snapshot();
-    if (['scanning', 'selecting', 'confirm', 'plan'].includes(this.stage)) {
-      if (['scanning', 'selecting', 'confirm'].includes(target.stage)) {
+    if (['scanning', 'selecting', 'confirm', 'plan', 'reselecting', 'refreshing'].includes(this.stage)) {
+      if (!['reselecting', 'refreshing'].includes(this.stage) &&
+        !(this.stage === 'confirm' && this.manualSelectionRequired) &&
+        ['scanning', 'selecting', 'confirm'].includes(target.stage)) {
         this.stage = target.stage; this.message = target.message;
       } else if (['failed', 'cancelled'].includes(target.stage)) {
         this.stage = target.stage; this.message = target.message;
@@ -46,7 +51,8 @@ export class SubjectTaskWorkflow {
     return { stage: this.stage, message: this.message, entry: this.entry,
       subjectId: this.plan?.subjectId ?? target.subjectId,
       plan: this.plan === undefined ? undefined : copySubjectCommand(this.plan),
-      active: ['taking_off', 'scanning', 'selecting', 'confirm', 'plan', 'starting'].includes(this.stage) };
+      active: ['taking_off', 'scanning', 'selecting', 'confirm', 'plan', 'reselecting', 'refreshing', 'starting'].includes(this.stage),
+      manualSelectionRequired: this.manualSelectionRequired };
   }
 
   async start(description: string, intent: AgentAction, host: SubjectTaskPort,
@@ -57,6 +63,7 @@ export class SubjectTaskWorkflow {
     }
     const epoch = ++this.epoch;
     const command = copySubjectCommand(intent);
+    this.manualSelectionRequired = false;
     this.host = host; this.plan = undefined; this.entry = entry;
     try {
       this.check(epoch, host);
@@ -90,10 +97,78 @@ export class SubjectTaskWorkflow {
     }
   }
 
+  async refreshSubjectCandidates(refresh: (isCurrent: () => boolean) => Promise<void>): Promise<AgentOutcome> {
+    if (this.snapshot().stage !== 'confirm' || this.plan === undefined || this.host === undefined) {
+      throw new Error('没有有效的主体确认，请重新发起');
+    }
+    const epoch = this.epoch; const reselection = ++this.reselectionEpoch;
+    const host = this.host; const plan = this.plan;
+    const isCurrent = (): boolean => epoch === this.epoch && reselection === this.reselectionEpoch &&
+      this.stage === 'refreshing' && this.host === host && this.plan === plan && host.isCurrent() &&
+      this.selection.snapshot().stage === 'confirm';
+    // Refreshing may release the aircraft's old lock. Its previous confirmation
+    // must stay blocked until a later manual selection observes the new lock.
+    this.manualSelectionRequired = true;
+    this.update('refreshing', '正在刷新候选主体，请稍候…');
+    try {
+      if (!isCurrent()) throw new Error('候选刷新已取消、过期或飞机状态已变化');
+      await refresh(isCurrent);
+      if (!isCurrent()) throw new Error('候选刷新已取消、过期或飞机状态已变化');
+      this.update('confirm', '候选已刷新，请再点击想拍的人');
+      return { message: this.message, confirmationRequired: true };
+    } catch (error) {
+      if (epoch === this.epoch && reselection === this.reselectionEpoch && this.host === host) {
+        if (this.selection.snapshot().stage === 'confirm' && host.isCurrent()) {
+          this.update('confirm', '候选刷新未完成，请重试刷新后再点击想拍的人');
+        } else {
+          this.plan = undefined; this.host = undefined;
+          this.update('failed', '主体确认已过期或飞机状态已变化，请重新发起');
+        }
+      }
+      throw error instanceof Error ? error : new Error('候选刷新失败');
+    }
+  }
+
+  async reselectSubject(subjectId: number, select: (isCurrent: () => boolean) => Promise<void>): Promise<AgentOutcome> {
+    if (this.snapshot().stage !== 'confirm' || this.plan === undefined || this.host === undefined) {
+      throw new Error('没有有效的主体确认，请重新发起');
+    }
+    if (!Number.isInteger(subjectId) || subjectId < 0 || subjectId > 255) throw new Error('主体编号无效');
+    const epoch = this.epoch; const reselection = ++this.reselectionEpoch;
+    const host = this.host; const plan = this.plan;
+    const isCurrent = (): boolean => epoch === this.epoch && reselection === this.reselectionEpoch &&
+      this.stage === 'reselecting' && this.host === host && this.plan === plan && host.isCurrent() &&
+      this.selection.snapshot().stage === 'confirm';
+    this.update('reselecting', '正在更换画面中的主体，请稍候…');
+    try {
+      if (!isCurrent()) throw new Error('主体改选已取消、过期或飞机状态已变化');
+      await select(isCurrent);
+      if (!isCurrent()) throw new Error('主体改选已取消、过期或飞机状态已变化');
+      const replacement = copySubjectCommand(plan); replacement.subjectId = subjectId;
+      this.plan = replacement;
+      this.selection.reselect(subjectId);
+      this.manualSelectionRequired = false;
+      this.update('confirm', '已更换框选主体，请再次确认后执行本次任务');
+      return { message: this.message, confirmationRequired: true };
+    } catch (error) {
+      if (epoch === this.epoch && reselection === this.reselectionEpoch && this.host === host) {
+        if (this.selection.snapshot().stage === 'confirm' && host.isCurrent()) {
+          this.plan = plan;
+          this.update('confirm', '主体改选未完成，请核对当前框选后重试或取消');
+        } else {
+          this.plan = undefined; this.host = undefined;
+          this.update('failed', '主体确认已过期或飞机状态已变化，请重新发起');
+        }
+      }
+      throw error instanceof Error ? error : new Error('主体改选失败');
+    }
+  }
+
   async confirm(): Promise<AgentOutcome> {
     if (this.snapshot().stage !== 'confirm' || this.plan === undefined || this.host === undefined) {
       throw new Error('没有有效的主体确认，请重新发起');
     }
+    if (this.manualSelectionRequired) throw new Error('请先点击想拍的人完成主体改选，再确认');
     this.check(this.epoch, this.host);
     this.selection.confirm();
     if (this.plan.action === 'dolly_zoom') {
@@ -113,6 +188,7 @@ export class SubjectTaskWorkflow {
   cancel(): void {
     const active = this.snapshot().active;
     this.epoch++; this.plan = undefined; this.host = undefined; this.selection.cancel();
+    this.manualSelectionRequired = false;
     if (active) this.update('cancelled', '主体任务流程已取消，请查看飞机状态');
     else if (['shooting', 'completed'].includes(this.stage)) this.update('idle', '');
   }
@@ -120,6 +196,7 @@ export class SubjectTaskWorkflow {
   retireInactive(): boolean {
     if (this.snapshot().active) return false;
     this.epoch++; this.plan = undefined; this.host = undefined; this.selection.retireInactive();
+    this.manualSelectionRequired = false;
     this.update('idle', '');
     return true;
   }

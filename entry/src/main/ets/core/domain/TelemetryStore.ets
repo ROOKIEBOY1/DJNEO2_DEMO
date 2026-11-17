@@ -40,6 +40,12 @@ export interface CameraTelemetry {
   timeSynchronized: boolean;
 }
 
+export interface GimbalTelemetry {
+  observedAtMs: number;
+  pitchRaw: number;
+  payloadHex: string;
+}
+
 export interface TaskExceptionTelemetry {
   observedAtMs: number;
   codeRaw: number;
@@ -54,6 +60,7 @@ export interface TelemetryObservation {
   camera?: CameraTelemetry;
   navigation?: NavigationTelemetry;
   flight?: FlightTelemetry;
+  gimbal?: GimbalTelemetry;
 }
 
 export interface TelemetrySnapshot {
@@ -67,6 +74,8 @@ export interface TelemetrySnapshot {
   taskException?: TaskExceptionTelemetry;
   navigation?: NavigationTelemetry;
   navigationAgeMs?: number;
+  gimbal?: GimbalTelemetry;
+  gimbalAgeMs?: number;
 }
 
 export class TelemetryStore {
@@ -78,6 +87,7 @@ export class TelemetryStore {
   private camera?: CameraTelemetry;
   private taskException?: TaskExceptionTelemetry;
   private navigation?: NavigationTelemetry;
+  private gimbal?: GimbalTelemetry;
 
   observe(rawFrame: Uint8Array, observedAtMs: number): CameraTelemetry | undefined {
     return this.observeEvent(rawFrame, observedAtMs).camera;
@@ -92,6 +102,15 @@ export class TelemetryStore {
       return observed;
     }
     this.subject.observe(frame, observedAtMs);
+    // Only the captured Neo 2 layout is known. Keep the signed pitch raw;
+    // the candidate 0.1 degree scale still needs comparison with the official UI.
+    if (frame.sender === 4 && frame.receiver === 2 && frame.flags === 0 &&
+      frame.commandSet === 4 && frame.commandId === 5 && frame.payload.length === 50) {
+      this.gimbal = { observedAtMs: observedAtMs,
+        pitchRaw: new DataView(frame.payload.buffer, frame.payload.byteOffset,
+          frame.payload.byteLength).getInt16(0, true), payloadHex: toHex(frame.payload) };
+      observed.gimbal = this.gimbal;
+    }
     if (frame.sender === 3 && frame.commandSet === 3 && frame.commandId === 0x43 &&
       frame.payload.length >= 36) {
       const view = new DataView(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength);
@@ -175,6 +194,10 @@ export class TelemetryStore {
     if (this.navigation !== undefined) {
       result.navigation = this.navigation;
       result.navigationAgeMs = Math.max(0, nowMs - this.navigation.observedAtMs);
+    }
+    if (this.gimbal !== undefined) {
+      result.gimbal = this.gimbal;
+      result.gimbalAgeMs = Math.max(0, nowMs - this.gimbal.observedAtMs);
     }
     return result;
   }

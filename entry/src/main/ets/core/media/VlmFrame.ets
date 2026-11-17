@@ -9,6 +9,8 @@ export interface VlmFrame {
   candidatesObservedAtMs: number;
   candidates: SubjectBox[];
   currentSubjectId?: number;
+  // Unmarked RGBA copy, present only when a caller explicitly asks for it.
+  rgba?: ArrayBuffer;
 }
 
 export function trackedSubjectId(subject?: SubjectSnapshot): number | undefined {

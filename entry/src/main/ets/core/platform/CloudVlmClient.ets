@@ -5,7 +5,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AgentContext, AgentObservation, AgentResponse, agentObservationTimeoutMs } from '../domain/AgentAction';
 import { makeDeepSeekBody, parseDeepSeekResponse, SubjectSelectionProtocolError } from '../domain/DeepSeekPayload';
-import { needsSelfReference } from '../domain/SelfReference';
+import { referenceLabelFor } from '../domain/SelfReference';
+import { knownLabelList } from '../domain/ReferenceCircle';
 import { CloudVlmKeyStore } from './CloudVlmKeyStore';
 import { SelfReferencePhotoProvider } from './SelfReferencePhotoStore';
 
@@ -45,13 +46,21 @@ export class CloudVlmClient {
       if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
       if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
       let referenceJpeg: string | undefined;
-      if (needsSelfReference(observation, description)) {
-        try { referenceJpeg = await this.referencePhotos?.read(); }
-        catch (_) { throw new Error('“我”的参考照片不可用，请检查本机参考照片'); }
+      const referenceLabel = referenceLabelFor(observation, description);
+      if (referenceLabel !== undefined) {
+        if (this.referencePhotos === undefined) throw new Error(`“${referenceLabel}”的参考照片不可用，请检查本机参考照片`);
+        try { referenceJpeg = await this.referencePhotos.read(referenceLabel); }
+        catch (error) {
+          const detail = error instanceof Error ? error.message : '';
+          // The store already names the label and the reason; do not nest the wording.
+          if (detail.includes('参考照片')) throw error as Error;
+          throw new Error(detail.length > 0 ? `“${referenceLabel}”的参考照片不可用（${detail}）` :
+            `“${referenceLabel}”的参考照片不可用，请检查本机参考照片`);
+        }
         if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
         if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
         if (referenceJpeg === undefined || referenceJpeg.length === 0) {
-          throw new Error('缺少“我”的参考照片，请先配置本机参考照片');
+          throw new Error(`缺少“${referenceLabel}”的参考照片，请先配置本机参考照片`);
         }
       }
       if (this.session === undefined || this.networkId !== netId) {
@@ -123,11 +132,19 @@ export class CloudVlmClient {
                 'subject_selection', error.action, attempt, 'selection_protocol');
               if (attempt === 1) continue;
             }
+            if (observation.purpose !== 'subject_selection') {
+              // A rejected intent reply (for example an unknown roster label) must leave a
+              // trace; otherwise the only evidence is the user-facing error message.
+              const reason: string = error instanceof Error ? error.message : 'unknown';
+              hilog.warn(0, 'NeoVlm', '意图响应被拒 phase=%{public}s 原因=%{public}s',
+                observation.purpose ?? '普通动作', reason);
+            }
             throw error as Error;
           }
           if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
           if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
-          hilog.info(0, 'NeoVlm', '手机直连返回 action=%{public}s 耗时=%{public}dms', result.command?.action ?? '无', Date.now() - started);
+          hilog.info(0, 'NeoVlm', '手机直连返回 action=%{public}s 称呼=%{public}s 耗时=%{public}dms',
+            result.command?.action ?? '无', result.command?.referenceLabel ?? '无', Date.now() - started);
           return result;
         } finally {
           if (watchdog !== undefined) clearInterval(watchdog);
@@ -144,7 +161,8 @@ export class CloudVlmClient {
     const now = Date.now();
     const context: AgentContext = { phase: 'testing', airborne: false, flightStateFresh: false, tracking: false,
       taskKind: '', taskPrepared: false, taskActive: false, cameraIdle: true, recording: false,
-      radiusMeters: 2, framing: '半身', zoom: 2, retreat: true, movementSeconds: 0.5 };
+      radiusMeters: 2, framing: '半身', zoom: 2, retreat: true, movementSeconds: 0.5,
+      referenceLabels: knownLabelList() };
     const observation: AgentObservation = { requestId: `cloud-test-${now}`, sessionId: 0, flightGeneration: 0,
       controlGeneration: 0, requestedAtMs: now, context: context };
     await this.request(observation, '这是云端连接测试，请返回none，不执行任何飞行动作', () => true);

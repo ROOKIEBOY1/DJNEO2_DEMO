@@ -2,10 +2,11 @@ import { VlmFrame, VLM_SELECTION_TIMEOUT_MS } from '../media/VlmFrame';
 import { MovementDirection } from '../protocol/StickCodec';
 import { DollyFraming } from '../protocol/NativeTaskCodec';
 import { MovementStep, validateMovementSteps } from './MovementSequence';
+import { isKnownLabel, knownLabelsText } from './ReferenceCircle';
 
 export type AgentActionKind = 'select_subject' | 'cancel_subject' | 'set_dolly' | 'prepare_dolly' | 'dolly_zoom' |
   'circle' | 'follow' | 'photo' | 'record_start' | 'record_stop' | 'download_photo' | 'download_video' |
-  'move' | 'move_sequence' | 'stop' | 'takeoff' | 'land' | 'none';
+  'move' | 'move_sequence' | 'gimbal' | 'gimbal_stop' | 'stop' | 'takeoff' | 'land' | 'none';
 
 export type DirectFlightAction = 'takeoff' | 'land';
 
@@ -27,6 +28,7 @@ export interface AgentAction {
   action: AgentActionKind;
   subjectId?: number;
   subjectRequired?: boolean;
+  referenceLabel?: string;
   framing?: DollyFraming;
   zoom?: number;
   retreat?: boolean;
@@ -56,6 +58,7 @@ export interface AgentContext {
   zoom: number;
   retreat: boolean;
   movementSeconds: number;
+  referenceLabels: string[];
 }
 
 export interface AgentObservation {
@@ -67,6 +70,9 @@ export interface AgentObservation {
   requestedAtMs: number;
   context: AgentContext;
   frame?: VlmFrame;
+  // Frozen once the intent stage has resolved a roster label; the selection loop
+  // must reuse it verbatim and may not re-derive it from later wording.
+  referenceLabel?: string;
 }
 
 // Text-only planning can wait longer without extending the lifetime of visual IDs.
@@ -96,7 +102,7 @@ export function agentNeedsConfirmation(command: AgentAction): boolean {
 export function actionNeedsSubjectSelection(command: AgentAction): boolean {
   return ['dolly_zoom', 'follow', 'circle', 'select_subject'].includes(command.action) ||
     (['photo', 'record_start'].includes(command.action) &&
-      (command.subjectId !== undefined || command.subjectRequired === true));
+      (command.subjectId !== undefined || command.subjectRequired === true || command.referenceLabel !== undefined));
 }
 
 export function validateAgentAction(command: AgentAction, observation: AgentObservation): void {
@@ -112,14 +118,29 @@ export function validateAgentAction(command: AgentAction, observation: AgentObse
     case 'dolly_zoom': fields = ['subjectId', 'framing', 'zoom', 'retreat', 'recipe']; break;
     case 'prepare_dolly': fields = ['framing', 'zoom', 'retreat']; break;
     case 'circle': fields = ['radiusMeters', 'subjectId']; break;
-    case 'move': fields = ['direction', 'seconds']; break;
+    case 'move': case 'gimbal': fields = ['direction', 'seconds']; break;
     case 'move_sequence': fields = ['steps']; break;
     case 'none': fields = observation.purpose === 'subject_selection' ? ['message', 'selectionStatus'] : ['message']; break;
     case 'cancel_subject': case 'record_stop':
-    case 'download_photo': case 'download_video': case 'stop': case 'takeoff': case 'land': break;
+    case 'download_photo': case 'download_video': case 'gimbal_stop': case 'stop': case 'takeoff': case 'land': break;
     default: throw new Error('不支持的动作');
   }
-  if (Object.keys(command).some(key => key !== 'action' && !fields.includes(key))) throw new Error('动作包含无效参数');
+  if (Object.keys(command).some(key => key !== 'action' && key !== 'referenceLabel' && !fields.includes(key))) {
+    throw new Error('动作包含无效参数');
+  }
+  if (command.referenceLabel !== undefined) {
+    if (observation.purpose === 'subject_selection') throw new Error('选人阶段不能修改已确认的参考称呼');
+    if (!['dolly_zoom', 'photo', 'record_start', 'circle', 'follow', 'select_subject'].includes(command.action)) {
+      throw new Error('该动作不接受参考称呼');
+    }
+    if (typeof command.referenceLabel !== 'string' || !isKnownLabel(command.referenceLabel)) {
+      throw new Error(`未找到该称呼，可用：${knownLabelsText()}`);
+    }
+    if ((observation.purpose === 'shoot_intent' || observation.purpose === 'ground_dolly_intent') &&
+      command.subjectId !== undefined) {
+      throw new Error('参考称呼阶段不能同时指定主体编号');
+    }
+  }
   if (Object.keys(command).includes('selectionStatus') &&
     command.selectionStatus !== 'not_found' && command.selectionStatus !== 'ambiguous') {
     throw new Error('选人结果状态无效');
@@ -148,7 +169,10 @@ export function validateAgentAction(command: AgentAction, observation: AgentObse
   }
   if (command.action === 'move' && !['forward', 'backward', 'left', 'right', 'up', 'down',
     'turn_left', 'turn_right'].includes(command.direction ?? '')) throw new Error('移动方向无效');
-  if (command.action === 'move' && command.seconds === undefined) {
+  if (command.action === 'gimbal' && !['up', 'down'].includes(command.direction ?? '')) {
+    throw new Error('云台方向仅支持向上或向下');
+  }
+  if ((command.action === 'move' || command.action === 'gimbal') && command.seconds === undefined) {
     throw new Error('模型未给出有效移动时长，请重新说明移动幅度或秒数');
   }
   if (command.seconds !== undefined && (typeof command.seconds !== 'number' || !Number.isFinite(command.seconds) ||
@@ -194,6 +218,8 @@ export function agentActionLabel(command: AgentAction): string {
       return `${['前进', '后退', '左移', '右移', '上升', '下降', '左转', '右转'][directions.indexOf(command.direction as MovementDirection)]} ${command.seconds} 秒`;
     }
     case 'move_sequence': return '执行连续基础运动';
+    case 'gimbal': return `云台向${command.direction === 'up' ? '上' : '下'} ${command.seconds} 秒`;
+    case 'gimbal_stop': return '停止云台';
     case 'stop': return '停止任务并回中';
     case 'takeoff': return '起飞';
     case 'land': return '降落';

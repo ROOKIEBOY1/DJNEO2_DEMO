@@ -60,6 +60,19 @@ export class SubjectSelectionWorkflow {
     }
   }
 
+  reselect(subjectId: number): void {
+    if (this.snapshot().stage !== 'confirm' || this.host === undefined) {
+      throw new Error('没有有效的主体确认，请重新发起');
+    }
+    if (!Number.isInteger(subjectId) || subjectId < 0 || subjectId > 255) {
+      throw new Error('主体编号无效');
+    }
+    this.check(this.epoch, this.host);
+    // A manual correction uses the original confirmation deadline.
+    this.subjectId = subjectId;
+    this.update('confirm', '请确认画面中框选的主体');
+  }
+
   confirm(): number {
     if (this.snapshot().stage !== 'confirm' || this.subjectId === undefined || this.host === undefined) {
       throw new Error('没有有效的主体确认，请重新发起');

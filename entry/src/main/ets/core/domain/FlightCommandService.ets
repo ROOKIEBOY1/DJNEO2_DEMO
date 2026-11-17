@@ -1,6 +1,7 @@
 import { axesForMovement, MovementDirection, validateMovementDuration } from '../protocol/StickCodec';
 import { CancellationToken, ErrorLayer, failure, OperationResult, success } from './OperationResult';
 import { DroneSession } from './DroneSession';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
 export interface FlightCommandSnapshot {
   takeoffSent: boolean;
@@ -88,8 +89,25 @@ export class FlightCommandService {
     }
     this.cycleEvidenceAtMs = Date.now();
     this.takeoffSentValue = true;
+    const requestedAt = this.cycleEvidenceAtMs;
+    const generation = this.generationValue;
+    const owner = this.activeToken;
+    const current = (): boolean => generation === this.generationValue && owner === this.activeToken &&
+      !owner.isCancelled() && !this.tokenCancelled(token) && !this.landRequestedValue && !this.landSentValue;
     try {
       const reply = await this.session.requestFlight(1);
+      if (!current()) return failure(ErrorLayer.TASK, 'TAKEOFF_CANCELLED', '起飞确认已取消或飞行轮次已变化');
+      if (reply === undefined) {
+        hilog.warn(0, 'NeoFlight', '起飞回复缺失，核对本次请求后的悬停状态 requestedAt=%{public}d', requestedAt);
+        const confirmed = await this.confirmTakeoffTelemetry(requestedAt, current);
+        if (!current()) return failure(ErrorLayer.TASK, 'TAKEOFF_CANCELLED', '起飞确认已取消或飞行轮次已变化');
+        if (confirmed) {
+          this.takeoffAcknowledgedValue = true;
+          return success('起飞回复缺失，已通过新鲜悬停状态确认起飞');
+        }
+        return failure(ErrorLayer.COMMAND, 'TAKEOFF_UNCONFIRMED',
+          '起飞回复缺失，未确认本次起飞后的稳定悬停；飞机仍可能已起飞，请观察或降落');
+      }
       this.takeoffAcknowledgedValue = isSuccessReply(reply);
       if (!this.takeoffAcknowledgedValue) return failure(ErrorLayer.COMMAND, 'TAKEOFF_UNCONFIRMED',
         `起飞请求未获成功回复（${replyHex(reply)}）；飞机仍可能已起飞，请观察或降落`);
@@ -97,6 +115,39 @@ export class FlightCommandService {
     } catch (error) {
       return failure(ErrorLayer.COMMAND, 'TAKEOFF_SEND_FAILED', errorMessage(error));
     }
+  }
+
+  private async confirmTakeoffTelemetry(requestedAt: number, current: () => boolean): Promise<boolean> {
+    const sessionId = this.session.sessionId();
+    const sessionGeneration = this.session.snapshot().generation;
+    const deadline = Date.now() + 8000;
+    let stableSince: number | undefined;
+    let firstObservedAt: number | undefined;
+    let lastObservedAt: number | undefined;
+    while (Date.now() < deadline && current()) {
+      const state = this.session.snapshot();
+      if (this.session.sessionId() !== sessionId || state.generation !== sessionGeneration ||
+        state.phase !== 'ready' || !this.session.isReliableLinkFresh()) break;
+      const telemetry = state.telemetry; const flight = telemetry.flight;
+      const now = Date.now(); const age = telemetry.flightAgeMs;
+      const valid = flight !== undefined && Number.isFinite(flight.observedAtMs) &&
+        flight.observedAtMs > requestedAt && flight.observedAtMs <= now &&
+        age !== undefined && age >= 0 && age <= 500 && now - flight.observedAtMs <= 500 &&
+        flight.airborne === true && flight.motorsOn === true && flight.modeRaw === 6 &&
+        (lastObservedAt === undefined || flight.observedAtMs >= lastObservedAt);
+      if (valid && flight !== undefined) {
+        stableSince = stableSince ?? now; firstObservedAt = firstObservedAt ?? flight.observedAtMs;
+        lastObservedAt = flight.observedAtMs;
+        if (now - stableSince >= 500 && lastObservedAt > firstObservedAt && current()) {
+          hilog.info(0, 'NeoFlight', '起飞遥测确认 session=%{public}d requestedAt=%{public}d observedAt=%{public}d',
+            sessionId, requestedAt, lastObservedAt);
+          return true;
+        }
+      } else { stableSince = undefined; firstObservedAt = undefined; lastObservedAt = undefined; }
+      await delay(Math.min(50, deadline - Date.now()));
+    }
+    hilog.warn(0, 'NeoFlight', '起飞遥测未确认 requestedAt=%{public}d current=%{public}s', requestedAt, `${current()}`);
+    return false;
   }
 
   async move(direction: MovementDirection, seconds: number = 0.5,

@@ -176,9 +176,9 @@ private:
             const bool uv = pixelFormat == AV_PIXEL_FORMAT_NV12;
             const auto *y = data + attr.offset;
             const auto *chroma = y + size;
-            const int scale = std::max(width, height);
-            sample.width = scale > 640 ? std::max(1, width * 640 / scale) : width;
-            sample.height = scale > 640 ? std::max(1, height * 640 / scale) : height;
+            // Preserve decoded detail for visual subject selection.
+            sample.width = width;
+            sample.height = height;
             sample.at = attr.pts / 1000;
             sample.pixels.resize(static_cast<size_t>(sample.width) * sample.height * 4);
             for (int row = 0; row < sample.height; ++row) {

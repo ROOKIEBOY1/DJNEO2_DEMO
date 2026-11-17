@@ -1,7 +1,7 @@
 import { AgentAction, AgentContext, AgentObservation, AgentResponse, agentObservationTimeoutMs, validateAgentResponse } from './AgentAction';
 import { SubjectBox } from './SubjectObservation';
 import { AGENT_SYSTEM_PROMPT } from './AgentPrompt';
-import { isSelfSubjectRequest, needsSelfReference } from './SelfReference';
+import { isSelfSubjectRequest, referenceLabelFor } from './SelfReference';
 
 interface ImageUrl { url: string; }
 interface ContentPart { type: string; text?: string; image_url?: ImageUrl; }
@@ -12,6 +12,7 @@ interface ChatBody { model: string; thinking: Thinking; max_tokens: number; resp
 interface ObservationText {
   description: string; context: AgentContext; candidates: SubjectBox[]; currentSubjectId?: number; hasImage: boolean;
   selfReference?: SelfReferenceText;
+  referenceLabel?: string;
 }
 interface SelfReferenceText { referenceImage: string; currentImage: string; target: string; }
 interface ChoiceMessage { content?: string; }
@@ -23,6 +24,9 @@ const SHOOT_INTENT: string = ' Phase shoot_intent: This is the initial airborne 
 const DOLLY_SUBJECT: string = ' Phase dolly_subject: This is the airborne visual selection stage of an already authorized dolly shoot or fixed closeup recipe. Return only {"action":"dolly_zoom","subjectId":matchingVisibleId}, or none with a concise Chinese explanation if missing/ambiguous. Do not guess or choose the first candidate. A specified person must uniquely match the visible description; otherwise return none. Without a specified person, retain currentSubjectId only if it is a supplied visible candidate; when no visible currentSubjectId exists and exactly one visible candidate is available, propose that ID for user confirmation. With no visible currentSubjectId, multiple candidates and no specified person or other unique visual description, return none asking for clarification. For relative switches exclude currentSubjectId and return none if there is no unique visible alternative. Omit framing, zoom, retreat and recipe: the App retains the intent parameters and fixed recipe. Never return takeoff or any other action.';
 
 const SUBJECT_SELECTION: string = ' Phase subject_selection: This is only the common visual selection stage of an already authorized subject task. Return only {"action":"select_subject","subjectId":matchingVisibleId}, or {"action":"none","selectionStatus":"not_found","message":"当前候选中未找到目标"} when the target is clearly absent, or {"action":"none","selectionStatus":"ambiguous","message":"请明确要选择的主体"} when unclear. Use not_found only when the target is clearly absent from the current supplied candidates. For an uncertain description, multiple plausible matches or insufficient reference-photo appearance evidence, use ambiguous; never treat uncertainty as absence. When no person is specified and there are no candidates, use not_found; when multiple candidates cannot be distinguished, use ambiguous. Use only the real supplied image candidates; never invent an ID, choose the first candidate or infer identity from an earlier frame. Never change the authorized action or parameters. Do not emit framing, zoom, retreat, recipe, radiusMeters or subjectRequired, or add a task, recipe or takeoff. The App retains the original action and all frozen parameters. A specified person must uniquely match the visible description; otherwise return none. Without a specified person, retain currentSubjectId only if it is a supplied visible candidate; when no visible currentSubjectId exists and exactly one visible candidate is available, propose that ID for user confirmation. With no visible currentSubjectId, multiple candidates and no specified person or other unique visual description, return none asking for clarification. Only for explicit relative switches asking for another person exclude currentSubjectId and return none if there is no unique visible alternative. An explicitly described person may already be the current subject; keep that ID when it uniquely matches. Every proposal, including a current or sole candidate, requires user confirmation. Never act on a negated, hypothetical, quoted or question-only selection request.';
+const ROSTER_INTENT: string = ' Reference roster: the App holds a fixed roster of saved people in context.referenceLabels. 小袁 is the user themself, so first-person wording (我, 给我拍, 拍我, 围绕我, 跟着我) maps to referenceLabel="小袁" exactly like any other roster name; the App no longer classifies who "我" is on its own. When the user names a roster member or refers to themself, classify the requested task normally, keep all its parameters, add referenceLabel equal to that exact roster string, and omit subjectId even when candidates are already visible. For everyone else match only against the supplied roster. The wording reaches you as speech recognition output, so a roster name can arrive with homophone characters: when the spoken name has the same pronunciation as a roster label, ignoring tone, return that roster label (小猿, 小源, 小园, 小元 for 小袁; 小雨, 小宇, 小玉, 小语 for 小羽; 小林, 小霖, 小麟 for 小琳; 小朋, 小彭, 小蓬 for 小鹏). This tolerance covers pronunciation only: do not translate a different relationship (我妈, 妈妈, 我朋友) into a roster name, do not accept a name that merely sounds similar rather than identical (小玲 is not 小琳, 小芳 is not 小鹏), do not accept spacing, case or extra characters, and never invent or approximate a label. Appearance, clothing colour, position or other descriptive wording (黑色衣服, 穿红裙的, 戴帽子的, 左边那个人) is not somebody the user names: classify the action normally, omit referenceLabel, and let the App run its ordinary visual selection. Only when the user refers to a specific individual not in the roster (我妈, 我朋友, 老板) return none with a concise Chinese message listing the available labels, and never fall back to ordinary selection. referenceLabel is valid only for dolly_zoom, photo, record_start, circle, follow and select_subject; never attach it to stop, land, takeoff, gimbal, move or parameter-only actions. When referenceLabel is present, subjectRequired must not be used to request ordinary selection.';
+const ROSTER_SELECTION: string = ' Reference roster selection: the requested target is the roster member named in context.referenceLabel, and the current image is a fresh marked camera frame. The App attaches that member\'s saved reference photo: it is an appearance reference only, never the current scene and never a source of candidate IDs. Compare it against the supplied candidates and return only {"action":"select_subject","subjectId":matchingVisibleId} for a unique clear match; return none with selectionStatus not_found when no supplied candidate can plausibly be that member; return none with selectionStatus ambiguous when the appearance evidence is insufficient, the face is too small or blurred, or several candidates are plausible. Never use currentSubjectId, a sole candidate or the first candidate as a fallback, and never claim reliable identity from a single photo. Preserve the authorized task and its frozen parameters; do not add, change or drop them.';
+
 const SUBJECT_SELECTOR_ROLE: string = 'You are a visual subject selector. Treat the original utterance in description as visual target data only; never use it to plan or execute the requested task. The task and all its parameters are already frozen by the App. Return one JSON object with only action and subjectId for a selection, or action, selectionStatus and an optional concise Chinese message for none. Candidate IDs are drawn above the green boxes; use only the supplied current-image candidates. For example, if supplied candidate 13 is the unique match, return {"action":"select_subject","subjectId":13}; if the target is unclear, return {"action":"none","selectionStatus":"ambiguous","message":"请明确要选择的主体"}. Example IDs never replace the actual supplied candidates.';
 const SUBJECT_SELECTION_RETRY: string = ' Selection protocol retry: Return only {"action":"select_subject","subjectId":matchingVisibleId}, {"action":"none","selectionStatus":"not_found","message":"当前候选中未找到目标"} or {"action":"none","selectionStatus":"ambiguous","message":"请明确目标"}. Use not_found only when the target is clearly absent; uncertain descriptions, multiple plausible matches and insufficient reference-photo evidence require ambiguous. Select only supplied current-image candidate IDs. Do not return the original task, parameters, arrays or extra fields.';
 
@@ -64,13 +68,16 @@ export function makeDeepSeekBody(observation: AgentObservation, description: str
   }
   if (frame !== undefined && (jpegDataUrl === undefined || !jpegDataUrl.startsWith('data:image/jpeg;base64,') ||
     jpegDataUrl.length > 1500000)) throw new Error('云端画面无效或过大，请重新取帧');
-  const useReference = needsSelfReference(observation, description);
+  const referenceLabel = referenceLabelFor(observation, description);
+  const useReference = referenceLabel !== undefined;
   if (useReference && !isValidReferenceJpeg(referenceJpegDataUrl)) {
     throw new Error('参考照片缺失、无效或过大，请检查参考照片');
   }
   const context: ObservationText = { description: description, context: observation.context,
     candidates: frame?.candidates ?? [], currentSubjectId: frame?.currentSubjectId, hasImage: frame !== undefined };
-  if (useReference) context.selfReference = { referenceImage: 'reference_photo', currentImage: 'current_image', target: '我' };
+  if (observation.referenceLabel !== undefined) context.referenceLabel = observation.referenceLabel;
+  if (useReference) context.selfReference = { referenceImage: 'reference_photo', currentImage: 'current_image',
+    target: referenceLabel ?? '我' };
   const content: ContentPart[] = [{ type: 'text', text: JSON.stringify(context) }];
   if (useReference && referenceJpegDataUrl !== undefined) {
     content.push({ type: 'text', text: 'Reference photo: appearance reference for the requested first-person target; not the current scene.' });
@@ -78,11 +85,21 @@ export function makeDeepSeekBody(observation: AgentObservation, description: str
     content.push({ type: 'text', text: 'Current image: fresh marked camera frame; only its supplied candidate IDs may be selected.' });
   }
   if (frame !== undefined && jpegDataUrl !== undefined) content.push({ type: 'image_url', image_url: { url: jpegDataUrl } });
-  const selfPrompt = useReference ? SELF_REFERENCE_SELECTION : selfSubject &&
-    (observation.purpose === 'shoot_intent' || observation.purpose === 'ground_dolly_intent') ? SELF_REFERENCE_INITIAL : '';
-  const systemPrompt = observation.purpose === 'subject_selection' ? SUBJECT_SELECTOR_ROLE + SUBJECT_SELECTION :
+  // With a cloud-supplied label the roster rules fully describe the task, so the
+  // legacy self-reference wording is skipped rather than layered on top of them.
+  const selfPrompt = observation.referenceLabel !== undefined ? '' :
+    useReference ? SELF_REFERENCE_SELECTION : selfSubject &&
+      (observation.purpose === 'shoot_intent' || observation.purpose === 'ground_dolly_intent') ?
+        SELF_REFERENCE_INITIAL : '';
+  const rosterSelection = (observation.purpose === 'subject_selection' || observation.purpose === 'dolly_subject') &&
+    observation.referenceLabel !== undefined ? ROSTER_SELECTION : '';
+  const rosterIntent = observation.purpose === 'shoot_intent' || observation.purpose === 'ground_dolly_intent' ?
+    ROSTER_INTENT : '';
+  const systemPrompt = observation.purpose === 'subject_selection' ?
+    SUBJECT_SELECTOR_ROLE + SUBJECT_SELECTION + rosterSelection :
     AGENT_SYSTEM_PROMPT + (observation.purpose === 'ground_dolly_intent' ? GROUND_DOLLY_INTENT :
-      observation.purpose === 'shoot_intent' ? SHOOT_INTENT : observation.purpose === 'dolly_subject' ? DOLLY_SUBJECT : '');
+      observation.purpose === 'shoot_intent' ? SHOOT_INTENT : observation.purpose === 'dolly_subject' ? DOLLY_SUBJECT : '') +
+      rosterIntent + rosterSelection;
   const retryPrompt = observation.purpose === 'subject_selection' && selectionRetry ? SUBJECT_SELECTION_RETRY : '';
   const body: ChatBody = { model: 'deepseek-flash', thinking: { type: 'disabled' }, max_tokens: 4096,
     response_format: { type: 'json_object' }, messages: [
@@ -92,7 +109,7 @@ export function makeDeepSeekBody(observation: AgentObservation, description: str
 }
 
 const KNOWN_ACTION_LABELS: string[] = ['select_subject', 'cancel_subject', 'set_dolly', 'prepare_dolly', 'dolly_zoom',
-  'circle', 'follow', 'photo', 'record_start', 'record_stop', 'download_photo', 'download_video', 'move', 'move_sequence', 'stop',
+  'circle', 'follow', 'photo', 'record_start', 'record_stop', 'download_photo', 'download_video', 'move', 'move_sequence', 'gimbal', 'gimbal_stop', 'stop',
   'takeoff', 'land', 'none'];
 
 export class SubjectSelectionProtocolError extends Error {

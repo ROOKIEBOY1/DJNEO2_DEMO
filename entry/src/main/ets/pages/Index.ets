@@ -89,6 +89,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.controller.stopGimbal('离开页面');
     this.stopVlmListening();
     this.controller.cancelAgentAction();
     this.controller.video.detach();
@@ -268,7 +269,9 @@ struct Index {
           Text('NEO 2 CONTROL').fontSize(20).fontWeight(FontWeight.Bold).fontColor('#101828')
             .gesture(LongPressGesture({ repeat: false, duration: 1000 }).onAction(() => {
               this.showEngineering = !this.showEngineering;
-              if (!this.showEngineering) { this.showConsole = false; this.showAssistant = true; }
+              if (!this.showEngineering) {
+                this.controller.stopGimbal('退出设置'); this.showConsole = false; this.showAssistant = true;
+              }
             }))
           Text(this.showEngineering ? '设置 · 长按标题返回' : '长按标题进入设置').fontSize(12).fontColor('#667085')
         }.alignItems(HorizontalAlign.Start)
@@ -414,6 +417,39 @@ struct Index {
             }.width('100%')
             Text(`起飞请求:${this.state.flight.takeoffSent ? '是' : '否'} · ACK:${this.state.flight.takeoffAcknowledged ? '是' : '否'} · 空中遥测:${this.state.session.telemetry.flight?.airborne === true ? '是' : '否'}`)
               .width('100%').fontSize(12).fontColor('#475467').margin({ top: 8 })
+
+            this.SectionHeader({ title: '云台调节', detail: `${this.state.defaultMovementSeconds.toFixed(1)} 秒/次` })
+            Text(`俯仰原值：${(this.state.session.telemetry.gimbalAgeMs ?? Infinity) <= 500 ?
+              (this.state.session.telemetry.gimbal?.pitchRaw ?? '--') : '--'} · 角度单位待核准`)
+              .width('100%').fontSize(12).fontColor('#475467')
+            Row({ space: 8 }) {
+              Button('云台向上').layoutWeight(1).enabled(this.state.gimbal.available)
+                .onClick(() => this.controller.pulseGimbal('up'))
+              Button('云台向下').layoutWeight(1).enabled(this.state.gimbal.available)
+                .onClick(() => this.controller.pulseGimbal('down'))
+              Button('停止云台').layoutWeight(1).enabled(this.state.gimbal.active)
+                .onClick(() => this.controller.stopGimbal())
+            }.width('100%').margin({ top: 8 })
+            Text(this.state.gimbal.message).width('100%').fontSize(12).fontColor('#667085').margin({ top: 6 })
+            Text('空中、地面或运镜期间均可调节。也可说“云台向上两秒”“停止云台”。')
+              .width('100%').fontSize(12).fontColor('#667085').margin({ top: 4 })
+
+            this.SectionHeader({ title: '人脸比对实验', detail: '端侧 1:1 比对' })
+            Text('取当前画面与指定参考照片做端侧比对，只测量数据，不执行任何飞行动作。')
+              .width('100%').fontSize(12).fontColor('#667085')
+            Row({ space: 6 }) {
+              Button('小袁').layoutWeight(1).fontSize(13)
+                .onClick(() => { this.controller.runFaceProbe('小袁'); })
+              Button('小羽').layoutWeight(1).fontSize(13)
+                .onClick(() => { this.controller.runFaceProbe('小羽'); })
+              Button('小鹏').layoutWeight(1).fontSize(13)
+                .onClick(() => { this.controller.runFaceProbe('小鹏'); })
+              Button('小琳').layoutWeight(1).fontSize(13)
+                .onClick(() => { this.controller.runFaceProbe('小琳'); })
+            }.width('100%').margin({ top: 8 })
+            if (this.state.faceProbeReport.length > 0) {
+              Text(this.state.faceProbeReport).width('100%').fontSize(12).fontColor('#475467').margin({ top: 6 })
+            }
 
             this.SectionHeader({ title: '原生任务', detail: this.state.nativeTask.executionObserved ? '已观察执行' : '尚未观察执行' })
             Text(`当前任务：${this.state.nativeTask.kind} · 启动回复：${this.state.nativeTask.startReply || '--'} · 停止回复：${this.state.nativeTask.stopReply || '--'}`)

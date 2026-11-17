@@ -1,11 +1,13 @@
 import { AppRuntime, ConsoleSnapshot } from '../core/domain/AppController';
 import { AssistantConversation, AssistantMessage } from '../core/domain/AssistantConversation';
+import { AgentOutcome } from '../core/domain/AgentAction';
 import { AssistantAutoScroll, AssistantScrollContent } from '../core/domain/AssistantAutoScroll';
 import { assistantProgress } from '../core/domain/AssistantProgress';
 import { flightPlanPresentation, taskProgressPresentation, videoResultReady, videoResultPresentation, flightResultMetrics, ResultMetric, subjectTaskSnapshot, subjectConfirmationLabel } from '../core/domain/AssistantFlightPresentation';
 import { PreviewRecordingClock } from '../core/domain/PreviewRecordingClock';
 import { SubjectBox } from '../core/domain/SubjectObservation';
 import { selectedSubjectFrames } from '../core/domain/SubjectFramePresentation';
+import { ManualSubjectContext, ManualSubjectPick, manualSubjectCandidates, hitTestManualSubjectCandidates } from '../core/domain/ManualSubjectSelection';
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { fileUri } from '@kit.CoreFileKit';
@@ -37,12 +39,15 @@ export struct AssistantSheet {
   private resultPlayer: VideoController = new VideoController();
   private timer?: number;
   private epoch: number = 0;
+  private pendingResponses: number = 0;
   @State state: ConsoleSnapshot = this.controller.snapshot();
   @State messages: AssistantMessage[] = [];
   @State listening: boolean = false;
+  @State voiceStopping: boolean = false;
   @State processing: boolean = false;
   @State accepting: boolean = false;
   @State status: string = '';
+  @State manualSelectionNote: string = '';
   @State wave: boolean = false;
   @State progressAngle: number = 0;
   @State recordingTime: string = '00:00';
@@ -55,6 +60,8 @@ export struct AssistantSheet {
   @State resultFullscreen: boolean = false;
   @State resultPlaybackEpoch: number = 0;
   private seenMovieOutput: string = '';
+  private previewWidth: number = 0;
+  private previewHeight: number = 0;
 
   aboutToAppear(): void {
     this.appeared = true;
@@ -75,6 +82,7 @@ export struct AssistantSheet {
   }
   aboutToDisappear(): void {
     this.appeared = false; this.stopAutoScroll();
+    this.manualSelectionNote = '';
     if (this.timer !== undefined) clearInterval(this.timer);
     this.timer = undefined; this.epoch++;
     this.stopResultPlayback();
@@ -118,24 +126,40 @@ export struct AssistantSheet {
     }, delay);
   }
   private cancelProcessing(): void {
+    if (this.controller.isGimbalActionActive()) {
+      this.controller.cancelAgentAction(); return;
+    }
     const state = this.controller.snapshot();
     this.controller.cancelAgentAction();
     if (state.busy || state.nativeTask.activeOrUnknown || state.closeup.active) this.controller.center().catch(() => {});
   }
+  private beginProcessing(): void {
+    this.pendingResponses = (this.pendingResponses ?? 0) + 1; this.processing = true;
+  }
+  private endProcessing(): void {
+    this.pendingResponses = Math.max(0, (this.pendingResponses ?? 0) - 1);
+    this.processing = this.pendingResponses > 0;
+  }
   private async speak(): Promise<void> {
     this.expanded = true;
-    if (this.processing || this.listening) {
-      this.epoch++; this.cancelProcessing();
-      await this.controller.stopSubjectDescription().catch(() => {});
-      this.listening = false; this.processing = false; this.status = '已停止本次请求'; return;
+    if (this.voiceStopping) return;
+    if (this.listening) {
+      this.epoch++; this.listening = false; this.voiceStopping = true; this.status = '已停止聆听';
+      try { await this.controller.stopSubjectDescription().catch(() => {}); }
+      finally { this.voiceStopping = false; }
+      return;
     }
     if (this.accepting) return;
+    this.manualSelectionNote = '';
     this.stopResultPlayback(); this.mediaNote = '';
     const epoch = ++this.epoch; this.listening = true; this.status = '正在打开麦克风…';
+    let registered = false;
     try {
-      const text = await this.controller.listenForSubjectDescription((): void => { this.status = '请说话，我在听…'; }, false);
+      const text = await this.controller.listenForSubjectDescription((): void => {
+        if (epoch === this.epoch && this.listening) this.status = '请说话，我在听…';
+      }, false);
       if (epoch !== this.epoch) return;
-      this.listening = false; this.processing = true;
+      this.listening = false; this.beginProcessing(); registered = true;
       this.conversation.submit(text); this.messages = this.conversation.snapshot().messages;
       this.status = '正在理解你的拍摄需求…';
       const local = await this.controller.executeLocalFlightVoice(text);
@@ -146,7 +170,10 @@ export struct AssistantSheet {
       this.status = outcome.message;
     } catch (error) {
       if (epoch === this.epoch) this.status = error instanceof Error ? error.message : '没有听清，请再试一次';
-    } finally { if (epoch === this.epoch) { this.listening = false; this.processing = false; } }
+    } finally {
+      if (registered) this.endProcessing();
+      if (epoch === this.epoch) this.listening = false;
+    }
   }
   private async confirmSubject(): Promise<void> {
     await this.confirmAction('subject');
@@ -161,7 +188,11 @@ export struct AssistantSheet {
   }
   private async confirmAction(action: string): Promise<void> {
     if (this.processing || this.listening || this.accepting) return;
-    const epoch = ++this.epoch; this.processing = true;
+    if (action === 'subject' && (this.state.subjectTask ?? this.state.groundDolly)?.manualSelectionRequired === true) {
+      this.status = '请先点击想拍的人，再确认'; this.manualSelectionNote = this.status; return;
+    }
+    this.manualSelectionNote = '';
+    const epoch = ++this.epoch; this.beginProcessing();
     try {
       const pending = action === 'subject' ? this.controller.confirmSubjectTask() : action === 'execute' ?
         this.controller.executeSubjectPlan() : this.controller.confirmAgentAction();
@@ -170,14 +201,19 @@ export struct AssistantSheet {
       if (epoch === this.epoch) this.status = result.message;
     } catch (error) {
       if (epoch === this.epoch) this.status = error instanceof Error ? error.message : '拍摄启动失败';
-    } finally { if (epoch === this.epoch) { this.processing = false; this.state = this.controller.snapshot(); } }
+    } finally {
+      this.endProcessing();
+      if (epoch === this.epoch) this.state = this.controller.snapshot();
+    }
   }
   private land(): void {
+    this.manualSelectionNote = '';
     this.epoch++; this.processing = false; this.listening = false;
     this.controller.stopSubjectDescription().catch(() => {});
     this.controller.land().catch(() => {}); this.status = '正在请求降落…';
   }
   private closeDialogue(): void {
+    this.manualSelectionNote = '';
     this.epoch++; this.stopAutoScroll(); this.stopResultPlayback();
     if (this.processing || this.listening) {
       this.cancelProcessing(); this.controller.stopSubjectDescription().catch(() => {});
@@ -231,6 +267,113 @@ export struct AssistantSheet {
   private subjectFrames(): SubjectBox[] {
     return selectedSubjectFrames(subjectTaskSnapshot(this.state), this.state.selectedSubjectOverlay);
   }
+  private manualCandidates(displayed: ConsoleSnapshot): SubjectBox[] {
+    return manualSubjectCandidates(subjectTaskSnapshot(displayed), displayed.session.telemetry.subject,
+      displayed.videoPreview, Date.now());
+  }
+  private manualSelectionCurrent(epoch: number, pick: ManualSubjectContext): boolean {
+    if (epoch !== this.epoch || !this.appeared || !this.expanded) return false;
+    const current = this.controller.snapshot();
+    return current.session.generation === pick.sessionGeneration && current.flight.generation === pick.flightGeneration &&
+      current.videoPreview.stats.decoderEpoch === pick.decoderEpoch;
+  }
+  private previewClickHandler(displayed: ConsoleSnapshot): (event: ClickEvent) => void {
+    // Capture the snapshot rendered by this reactive Stack update, not a later state at tap time.
+    return (event: ClickEvent): void => { this.selectPreviewSubject(displayed, event.x, event.y); };
+  }
+  private async selectPreviewSubject(displayed: ConsoleSnapshot, x: number, y: number): Promise<void> {
+    const task = subjectTaskSnapshot(displayed);
+    const subject = displayed.session.telemetry.subject;
+    const stats = displayed.videoPreview.stats;
+    const now = Date.now();
+    const age = subject?.detectionAt === undefined ? Infinity : now - subject.detectionAt;
+    const nx = x / this.previewWidth; const ny = y / this.previewHeight;
+    this.controller.logManualSubjectTap(`tap x=${x} y=${y} nx=${nx} ny=${ny} vp=${this.previewWidth}x${this.previewHeight} ` +
+      `stage=${task.stage} appeared=${this.appeared} expanded=${this.expanded} processing=${this.processing} ` +
+      `listening=${this.listening} accepting=${this.accepting} busy=${this.state.busy} displayedBusy=${displayed.busy} ` +
+      `manualSelectionRequired=${task.manualSelectionRequired === true} tracking=${subject?.tracking === true} ` +
+      `candidates=${(subject?.candidates ?? []).map((box: SubjectBox): number => box.id).join(',')} ` +
+      `candidateAge=${age} detectionAt=${subject?.detectionAt ?? '无'} renderAge=${stats.lastRenderedAgeMs} ` +
+      `decoderEpoch=${stats.decoderEpoch ?? '无'} sessionGeneration=${displayed.session.generation} flightGeneration=${displayed.flight.generation}`);
+    if (!this.appeared) { this.controller.logManualSubjectTap('gate=not_appeared'); return; }
+    if (!this.expanded) { this.controller.logManualSubjectTap('gate=collapsed'); return; }
+    if (this.processing) { this.controller.logManualSubjectTap('gate=processing'); return; }
+    if (this.listening) { this.controller.logManualSubjectTap('gate=listening'); return; }
+    if (this.accepting) { this.controller.logManualSubjectTap('gate=accepting'); return; }
+    if (this.state.busy) { this.controller.logManualSubjectTap('gate=busy'); return; }
+    if (task.stage !== 'confirm') { this.controller.logManualSubjectTap('gate=stage'); return; }
+    if (!Number.isFinite(this.previewWidth) || !Number.isFinite(this.previewHeight) ||
+      this.previewWidth <= 0 || this.previewHeight <= 0) {
+      this.controller.logManualSubjectTap('gate=dimensions'); return;
+    }
+    if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      this.controller.logManualSubjectTap('gate=coordinates'); return;
+    }
+    const candidates = this.manualCandidates(displayed);
+    const freshContext = Number.isSafeInteger(subject?.detectionAt) && (subject?.detectionAt ?? -1) >= 0 &&
+      age >= 0 && age <= 500 && displayed.videoPreview.state === 'live' && stats.running === true &&
+      stats.waitingForKey === false && stats.recoveryPaused !== true &&
+      Number.isFinite(stats.lastRenderedAgeMs) && stats.lastRenderedAgeMs >= 0 && stats.lastRenderedAgeMs <= 1000 &&
+      Number.isSafeInteger(stats.decoderEpoch) && (stats.decoderEpoch ?? -1) >= 0 && task.active;
+    if (freshContext && subject?.tracking === true && candidates.length <= 1) {
+      this.controller.logManualSubjectTap(`decision=refresh reason=tracking_candidates_collapsed eligible=${candidates.length}`);
+      await this.requestManualSubjectChange(this.manualSubjectContext(displayed));
+      return;
+    }
+    if (candidates.length === 0) {
+      this.controller.logManualSubjectTap('gate=no_fresh_candidates');
+      this.status = '画面或候选已过期，请等待更新后重试'; this.manualSelectionNote = this.status; return;
+    }
+    const hit = hitTestManualSubjectCandidates(candidates, nx, ny);
+    this.controller.logManualSubjectTap(`hit=${hit.status} subjectId=${hit.subjectId ?? '无'} eligible=${candidates.map((box: SubjectBox): number => box.id).join(',')}`);
+    if (hit.status === 'none') {
+      this.status = '请点击画面中的候选人'; this.manualSelectionNote = this.status; return;
+    }
+    if (hit.status === 'ambiguous') {
+      this.status = '此处有多个候选人重叠，请点击目标更清晰的位置'; this.manualSelectionNote = this.status; return;
+    }
+    await this.requestManualSubjectChange(this.manualSubjectContext(displayed), hit.subjectId as number);
+  }
+  private manualSubjectContext(displayed: ConsoleSnapshot): ManualSubjectContext {
+    return {
+      detectionAtMs: displayed.session.telemetry.subject?.detectionAt as number,
+      sessionGeneration: displayed.session.generation, flightGeneration: displayed.flight.generation,
+      decoderEpoch: displayed.videoPreview.stats.decoderEpoch as number };
+  }
+  private async requestManualSubjectChange(context: ManualSubjectContext, subjectId?: number): Promise<void> {
+    const refresh = subjectId === undefined;
+    const epoch = ++this.epoch; this.beginProcessing(); this.manualSelectionNote = '';
+    this.status = refresh ? '正在刷新可选主体，请稍候…' : '正在更换框选主体…';
+    try {
+      let pending: Promise<AgentOutcome>;
+      if (subjectId === undefined) {
+        pending = this.controller.refreshSubjectTaskCandidates(context);
+      } else {
+        const pick: ManualSubjectPick = { subjectId: subjectId, detectionAtMs: context.detectionAtMs,
+          sessionGeneration: context.sessionGeneration, flightGeneration: context.flightGeneration,
+          decoderEpoch: context.decoderEpoch };
+        pending = this.controller.reselectSubjectTaskTarget(pick);
+      }
+      this.state = this.controller.snapshot();
+      const result = await pending;
+      const current = this.manualSelectionCurrent(epoch, context);
+      this.controller.logManualSubjectTap(`result=success operation=${refresh ? 'refresh' : 'reselect'} current=${current}`);
+      if (current) {
+        this.status = result.message; this.manualSelectionNote = result.message;
+      }
+    } catch (error) {
+      const current = this.manualSelectionCurrent(epoch, context);
+      const message = error instanceof Error ? error.message : '主体改选未完成，请重新点击画面';
+      this.controller.logManualSubjectTap(`result=failure operation=${refresh ? 'refresh' : 'reselect'} current=${current} message=${message}`);
+      if (current) {
+        this.status = message;
+        this.manualSelectionNote = this.status;
+      }
+    } finally {
+      this.endProcessing();
+      if (this.manualSelectionCurrent(epoch, context)) this.state = this.controller.snapshot();
+    }
+  }
   private selectResult(index: number): void {
     this.stopResultPlayback(); this.showMovie = false; this.mediaNote = ''; this.controller.selectAgentMedia(index);
     this.state = this.controller.snapshot();
@@ -274,13 +417,13 @@ export struct AssistantSheet {
   private async retryVideoReturn(): Promise<void> {
     if (this.processing || this.state.busy) return;
     this.stopResultPlayback();
-    const epoch = ++this.epoch; this.processing = true; this.status = '正在重试取回本次录像…';
+    const epoch = ++this.epoch; this.beginProcessing(); this.status = '正在重试取回本次录像…';
     try {
       await this.controller.retryCapturedVideo();
       if (epoch === this.epoch) this.status = '本次录像已取回';
     } catch (error) {
       if (epoch === this.epoch) this.status = error instanceof Error ? error.message : '录像取回失败，可重试';
-    } finally { if (epoch === this.epoch) this.processing = false; }
+    } finally { this.endProcessing(); }
   }
   private async recoverVideoPreview(): Promise<void> {
     const epoch = this.epoch;
@@ -292,6 +435,39 @@ export struct AssistantSheet {
       if (session.generation !== current.generation || session.sessionHex !== current.sessionHex) return;
       this.status = error instanceof Error ? error.message : '画面恢复请求未完成';
     }
+  }
+
+  @Builder
+  subjectPreview() {
+    Stack() {
+      XComponent({ id: 'neoAssistantVideo', type: XComponentType.SURFACE, controller: this.surface })
+        .width('100%').height('100%').hitTestBehavior(HitTestMode.None)
+      if (this.state.videoPreview.state === 'live' && this.state.videoPreview.stats.lastRenderedAgeMs <= 1000) {
+        ForEach(selectedSubjectFrames(subjectTaskSnapshot(this.state), this.state.selectedSubjectOverlay), (item: SubjectBox) => {
+          Image($r('app.media.subject_selection_gradient')).width(`${item.width * 100}%`).height(`${item.height * 100}%`)
+            .position({ x: `${item.left * 100}%`, y: `${item.top * 100}%` })
+            .objectFit(ImageFit.Fill).hitTestBehavior(HitTestMode.None)
+        }, (item: SubjectBox) => `${item.id}:${item.left}:${item.top}:${item.width}:${item.height}`)
+      }
+      if (this.state.videoPreview.state !== 'live') {
+        Text(this.state.videoPreview.label).fontSize(12).fontColor('#E5E7EB').padding(10).hitTestBehavior(HitTestMode.None)
+      }
+      Text('实时画面').fontSize(10).fontColor(Color.White).padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        .backgroundColor('#66000000').borderRadius(9).position({ x: 9, y: 9 }).hitTestBehavior(HitTestMode.None)
+      Row({ space: 5 }) {
+        if (this.recordingRunning) Circle().width(5).height(5).fill('#F97066')
+        Image($r('app.media.preview_camera_timer')).width(15).height(15)
+        Text(this.recordingTime).fontSize(11).fontFamily('monospace').fontColor(Color.White)
+      }.padding({ left: 7, right: 7, top: 4, bottom: 4 }).backgroundColor('#99000000').borderRadius(8)
+        .position({ right: 8, bottom: 8 }).hitTestBehavior(HitTestMode.None)
+    }.width('100%').aspectRatio(this.state.videoPreview.stats.width > 0 && this.state.videoPreview.stats.height > 0 ?
+      this.state.videoPreview.stats.width / this.state.videoPreview.stats.height : 16 / 9)
+      .backgroundColor('#17171C').borderRadius(18).clip(true)
+      .visibility(this.resultVisible() ? Visibility.None : Visibility.Visible)
+      .onAreaChange((_oldArea: Area, area: Area): void => {
+        this.previewWidth = Number(area.width); this.previewHeight = Number(area.height);
+      })
+      .onClick(this.previewClickHandler(this.state))
   }
 
   @Builder
@@ -313,31 +489,7 @@ export struct AssistantSheet {
         Text(this.state.nativeTask.stopNotice.message).fontSize(13).fontColor('#B54708')
           .lineHeight(20).width('100%').padding(10).backgroundColor('#FFF4E5').borderRadius(10)
       }
-      Stack() {
-        XComponent({ id: 'neoAssistantVideo', type: XComponentType.SURFACE, controller: this.surface })
-          .width('100%').height('100%').hitTestBehavior(HitTestMode.None)
-        if (this.state.videoPreview.state === 'live' && this.state.videoPreview.stats.lastRenderedAgeMs <= 1000) {
-          ForEach(this.subjectFrames(), (item: SubjectBox) => {
-            Image($r('app.media.subject_selection_gradient')).width(`${item.width * 100}%`).height(`${item.height * 100}%`)
-              .position({ x: `${item.left * 100}%`, y: `${item.top * 100}%` })
-              .objectFit(ImageFit.Fill).hitTestBehavior(HitTestMode.None)
-          }, (item: SubjectBox) => `${item.id}:${item.left}:${item.top}:${item.width}:${item.height}`)
-        }
-        if (this.state.videoPreview.state !== 'live') {
-          Text(this.state.videoPreview.label).fontSize(12).fontColor('#E5E7EB').padding(10)
-        }
-        Text('实时画面').fontSize(10).fontColor(Color.White).padding({ left: 7, right: 7, top: 3, bottom: 3 })
-          .backgroundColor('#66000000').borderRadius(9).position({ x: 9, y: 9 })
-        Row({ space: 5 }) {
-          if (this.recordingRunning) Circle().width(5).height(5).fill('#F97066')
-          Image($r('app.media.preview_camera_timer')).width(15).height(15)
-          Text(this.recordingTime).fontSize(11).fontFamily('monospace').fontColor(Color.White)
-        }.padding({ left: 7, right: 7, top: 4, bottom: 4 }).backgroundColor('#99000000').borderRadius(8)
-          .position({ right: 8, bottom: 8 }).hitTestBehavior(HitTestMode.None)
-      }.width('100%').aspectRatio(this.state.videoPreview.stats.width > 0 && this.state.videoPreview.stats.height > 0 ?
-        this.state.videoPreview.stats.width / this.state.videoPreview.stats.height : 16 / 9)
-        .backgroundColor('#17171C').borderRadius(18).clip(true)
-        .visibility(this.resultVisible() ? Visibility.None : Visibility.Visible)
+      this.subjectPreview()
       if (!this.resultVisible()) {
         Row({ space: 10 }) {
           Text(this.state.videoKeyframeRecovery?.message ?? '').fontSize(11).fontColor('#8B949C')
@@ -349,9 +501,14 @@ export struct AssistantSheet {
         }.width('100%')
       }
       if (subjectTaskSnapshot(this.state).stage === 'confirm') {
+          Text('选错了？点击画面中的候选人更换，再确认。').fontSize(12).fontColor('#8B949C').lineHeight(18).width('100%')
+          if (this.manualSelectionNote.length > 0) {
+            Text(this.manualSelectionNote).fontSize(12).fontColor('#B54708').lineHeight(18).width('100%')
+          }
           Button(subjectConfirmationLabel(this.state)).width('100%').height(44).fontSize(15).fontWeight(FontWeight.Medium)
             .backgroundColor('#6559E8').borderRadius(22)
             .enabled(!this.state.busy && !this.listening && !this.processing && !this.accepting &&
+              subjectTaskSnapshot(this.state).manualSelectionRequired !== true &&
               this.subjectFrames().length === 1).onClick(() => this.confirmSubject())
       }
       if (subjectTaskSnapshot(this.state).stage === 'plan') this.flightPlanCard()
@@ -572,7 +729,7 @@ export struct AssistantSheet {
                   }, (bar: number) => `${bar}`)
                 }.height(22).alignItems(VerticalAlign.Center)
               }
-              Text(this.listening ? '正在聆听…' : this.processing ? '点击停止' : '点击或按住说话')
+              Text(this.voiceStopping ? '正在结束聆听…' : this.listening ? '正在聆听…' : '点击或按住说话')
                 .fontSize(17).fontColor('#69717C').fontWeight(FontWeight.Regular).maxLines(1)
             }.layoutWeight(1).justifyContent(FlexAlign.Center)
             Image($r('app.media.voice_input_camera')).width(27).height(27).objectFit(ImageFit.Contain)
@@ -580,7 +737,7 @@ export struct AssistantSheet {
           }.width('100%').padding({ left: 14, right: 14 })
         }.height(54).width('100%').padding(0).borderRadius(30).backgroundColor(Color.Transparent)
           .accessibilityText('语音输入，点击或按住说话')
-          .enabled(!this.accepting).onClick(() => this.speak())
+          .enabled(!this.accepting && !this.voiceStopping).onClick(() => this.speak())
           .gesture(LongPressGesture({ repeat: false, duration: 350 }).onAction(() => this.speak()))
         }.height(54).width('100%').borderRadius(30).clip(true).backgroundColor('#CDE5E7EB')
           .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)

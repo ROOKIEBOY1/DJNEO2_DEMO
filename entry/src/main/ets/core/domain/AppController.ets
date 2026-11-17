@@ -1,5 +1,7 @@
 import { NativeTaskConfig, NativeTaskService, NativeTaskSnapshot } from './NativeTaskService';
 import { TelemetryObservation } from './TelemetryStore';
+import { GimbalControl, GimbalControlContext, GimbalControlPort, GimbalControlPose,
+  GimbalControlSnapshot, GimbalDirection } from './GimbalControl';
 import { DollyFraming, NativeTaskKind } from '../protocol/NativeTaskCodec';
 import { VoiceMotion } from './VoiceMotion';
 import * as nativeVideo from 'libneovideo.so';
@@ -20,19 +22,24 @@ import { GalleryVideoReceiver } from '../media/GalleryVideoReceiver';
 import { systemGalleryPort } from '../platform/SystemGallery';
 import { CloudVlmKeyStore } from '../platform/CloudVlmKeyStore';
 import { CloudVlmClient } from '../platform/CloudVlmClient';
+import { util } from '@kit.ArkTS';
 import { SelfReferencePhotoStore } from '../platform/SelfReferencePhotoStore';
+import { FaceProbeRunner, formatProbeReport, pickReferenceMatch, ProbeCandidateResult, ReferencePick }
+  from '../platform/FaceProbe';
 import { isSelfSubjectRequest } from './SelfReference';
+import { knownLabelList, rosterLabelInText, SELF_LABEL } from './ReferenceCircle';
 import { CaptureMedia } from '../media/CaptureMedia';
 import { MediaDownloadResult } from '../media/MediaDownloader';
 import { CancellationToken, ErrorLayer, failure, OperationResult, success } from './OperationResult';
 import { MovementDirection } from '../protocol/StickCodec';
-import { VoiceCommand, VoiceCommandAdapter, VoiceCommandSnapshot } from './VoiceCommandAdapter';
+import { parseVoiceCommand, VoiceCommand, VoiceCommandAdapter, VoiceCommandSnapshot } from './VoiceCommandAdapter';
 import { Context } from '@kit.AbilityKit';
 import { LocalSpeechRecognizer } from '../platform/LocalSpeechRecognizer';
 import { AircraftProfileStore, AircraftProfileSummary } from '../profile/AircraftProfileStore';
 import { NeoWifiLink } from '../platform/NeoWifiLink';
 import { SubjectBox, selectedSubjectOverlay } from './SubjectObservation';
 import { SubjectTaskWorkflow, SubjectTaskSnapshot, SubjectTaskPort } from './SubjectTaskWorkflow';
+import { ManualSubjectContext, ManualSubjectPick, manualSubjectCandidates } from './ManualSubjectSelection';
 import { AutoSubjectSearch, SubjectSearchResult } from './AutoSubjectSearch';
 import { SEARCH_PICTURE_WAIT_MS, searchPictureNeedsRecovery, SubjectSearchFrameUnavailable,
   SubjectSearchPictureStability } from './SubjectSearchPicture';
@@ -96,6 +103,8 @@ export interface ConsoleSnapshot {
   cloudVlmStatus: string;
   subjectScanStatus: string;
   selectedSubjectOverlay: SubjectBox[];
+  gimbal: GimbalControlSnapshot;
+  faceProbeReport: string;
 }
 
 interface PendingAgentAction { observation: AgentObservation; command: AgentAction; expiresAt: number; }
@@ -110,6 +119,10 @@ export interface DollyDemoSnapshot {
 export type ConsoleListener = (snapshot: ConsoleSnapshot) => void;
 
 export class AppController {
+  // Exposed so the face probe can read the same validated reference bytes the cloud path uses.
+  private readonly referencePhotos: SelfReferencePhotoStore;
+  private readonly faceProbe: FaceProbeRunner = new FaceProbeRunner();
+  private faceProbeReport: string = '';
   private readonly movieComposer: MovieComposer = new MovieComposer(nativeMoviePort());
   private readonly movieFiles: NativeMovieFiles = new NativeMovieFiles();
   private moviePreparing: boolean = false;
@@ -160,6 +173,8 @@ export class AppController {
   private autoScanMessage: string = '起飞悬停后自动扫描主体';
   private selectedSubjectId?: number;
   private vlmFramePending: boolean = false;
+  private vlmFrameOwner: number = 0;
+  private vlmFrameRetired: number = 0;
   private agentGeneration: number = 0;
   private movementSequenceToken?: CancellationToken;
   private subjectSearch?: AutoSubjectSearch;
@@ -205,10 +220,16 @@ export class AppController {
   private lastErrorValue: string = '';
   private logsValue: string[] = [];
   private wifiProgressValue: string = '等待选择飞机';
+  private gimbalControl?: GimbalControl;
+  private gimbalActionSequence: number = 0;
+  private gimbalActionOwner?: number;
+  private controlIntentVlm?: CloudVlmClient;
+  private controlIntentOwner?: string;
 
   constructor(filesDirectory: string, context: Context) {
     this.outputDirectory = filesDirectory;
-    this.cloudVlm = new CloudVlmClient(this.cloudKeys, new SelfReferencePhotoStore(context));
+    this.referencePhotos = new SelfReferencePhotoStore(context);
+    this.cloudVlm = new CloudVlmClient(this.cloudKeys, this.referencePhotos);
     this.profiles = new AircraftProfileStore(filesDirectory);
     this.session = new DroneSession();
     this.flight = new FlightCommandService(this.session);
@@ -229,6 +250,7 @@ export class AppController {
     this.session.setCameraTelemetryListener((): void => this.observeShootingTelemetry());
     this.session.setTaskTelemetryListener((observation: TelemetryObservation): void => this.observeTaskTelemetry(observation));
     this.session.setListener((state: DroneSessionSnapshot) => {
+      this.gimbalControl?.observe();
       this.video.setSession(this.videoSessionEnabled ? videoSessionIdentity(state.phase, state.sessionHex) : '');
       this.pollVideoKeyframeRecovery();
       this.emit();
@@ -254,6 +276,7 @@ export class AppController {
       this.pollAutoSubjectScan().catch((error: Error) => this.recordException('自动扫描', error));
       this.pollVideoKeyframeRecovery();
       this.logVideoDiagnostics(now);
+      this.gimbalControl?.observe();
       this.emit();
     }, 250);
     this.emit();
@@ -330,6 +353,84 @@ export class AppController {
     }
   }
 
+  private gimbalContext(): GimbalControlContext {
+    const state = this.session.snapshot(); const telemetry = state.telemetry;
+    const now = Date.now(); const pose = telemetry.gimbal;
+    const ageValid = (age: number | undefined, limit: number): boolean =>
+      age !== undefined && Number.isFinite(age) && age >= 0 && age <= limit;
+    const gimbalPose: GimbalControlPose | undefined = pose === undefined ? undefined :
+      { observedAtMs: pose.observedAtMs, pitchRaw: pose.pitchRaw };
+    const result: GimbalControlContext = {
+      // A grounded flight-cycle reset keeps the same gimbal/transport session.
+      // It must not retire the pending zero candidate or bypass pose checks.
+      identity: `${state.generation}:${state.sessionHex}`,
+      ready: state.phase === 'ready' && state.deviceVerified && state.lastError.length === 0 &&
+        this.connectionAttempt === undefined && ageValid(state.controlDownlinkAgeMs, 1000) &&
+        pose !== undefined && pose.observedAtMs <= now,
+      pose: gimbalPose, poseAgeMs: pose === undefined ? undefined : now - pose.observedAtMs,
+      pendingPackets: this.session.gimbalPendingPackets()
+    };
+    return result;
+  }
+
+  private gimbalService(): GimbalControl {
+    if (this.gimbalControl === undefined) {
+      const port: GimbalControlPort = { context: (): GimbalControlContext => this.gimbalContext(),
+        sendSpeed: (speedRaw: number): Promise<void> => this.session.sendGimbalSpeed(speedRaw),
+        nowMs: (): number => this.keyframeClock(),
+        schedule: (callback: () => void, delayMs: number): number => setTimeout(callback, delayMs),
+        cancel: (timer: number): void => clearTimeout(timer),
+        log: (message: string): void => { this.log(`云台控制：${message}`); this.emit(); } };
+      this.gimbalControl = new GimbalControl(port);
+    }
+    return this.gimbalControl;
+  }
+
+  pulseGimbal(direction: GimbalDirection): void {
+    try { this.gimbalService().pulse(direction, this.defaultMovementSeconds); }
+    catch (error) { this.log(`云台点动未发送：${asError(error).message}`); }
+    this.emit();
+  }
+
+  stopGimbal(reason: string = '用户停止'): void {
+    this.cancelControlIntent();
+    this.gimbalControl?.stop(reason); this.emit();
+  }
+
+  isGimbalActionActive(): boolean {
+    return this.controlIntentOwner !== undefined || this.gimbalActionOwner !== undefined ||
+      this.gimbalControl?.snapshot().active === true;
+  }
+
+  private async executeGimbalAction(direction: GimbalDirection, seconds: number): Promise<AgentOutcome> {
+    if (this.gimbalActionOwner !== undefined) throw new Error('已有云台调节正在执行');
+    const owner = (this.gimbalActionSequence ?? 0) + 1;
+    this.gimbalActionSequence = owner; this.gimbalActionOwner = owner;
+    const label = `云台${direction === 'up' ? '向上' : '向下'} ${seconds} 秒`;
+    this.agentFeedback = `正在调节${label}…`; this.log(this.agentFeedback); this.emit();
+    try {
+      // Gimbal work owns neither flight busy state nor native-task cancellation.
+      await this.gimbalService().run(direction, seconds);
+      const outcome: AgentOutcome = { message: `已完成${label}调节` };
+      if (this.gimbalActionOwner === owner) this.agentFeedback = outcome.message;
+      return outcome;
+    } finally {
+      if (this.gimbalActionOwner === owner) this.gimbalActionOwner = undefined;
+      this.emit();
+    }
+  }
+
+  async executeGimbalVoice(text: string): Promise<AgentOutcome | undefined> {
+    const command = parseVoiceCommand(text);
+    if (command?.kind === 'gimbal_stop') {
+      this.stopGimbal('语音停止云台');
+      return { message: '已停止云台续发' };
+    }
+    if (command?.kind !== 'gimbal') return undefined;
+    const seconds = command.usesDefaultDuration ? this.defaultMovementSeconds : command.durationSeconds;
+    return this.executeGimbalAction(command.direction as GimbalDirection, seconds as number);
+  }
+
   snapshot(): ConsoleSnapshot {
     this.syncMovieSources();
     if (this.pendingAgentAction !== undefined && Date.now() > this.pendingAgentAction.expiresAt) {
@@ -386,6 +487,8 @@ export class AppController {
       videoCapturePending: this.captureMedia.hasPending('video'),
       cloudVlmConfigured: this.cloudVlmConfigured, cloudVlmStatus: this.cloudVlmStatus,
       subjectScanStatus: this.autoScanMessage,
+      gimbal: this.gimbalService().snapshot(),
+      faceProbeReport: this.faceProbeReport,
       selectedSubjectOverlay: selectedSubjectOverlay(subject, this.selectedSubjectId)
     };
     result.movieCanCompose = movieSourceReady(result);
@@ -824,21 +927,36 @@ export class AppController {
   }
 
   private async requestHoverSubjectScan(token: CancellationToken, restart: boolean = false,
-    operationDeadlineMs?: number): Promise<OperationResult<string>> {
+    operationDeadlineMs?: number, isCurrent: () => boolean = (): boolean => true): Promise<OperationResult<string>> {
+      if (!isCurrent()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体扫描已取消或确认已过期');
       if (this.hoverScanAttempted && !restart) {
         return failure<string>(ErrorLayer.TASK, 'SUBJECT_SCAN_ALREADY_ATTEMPTED', '本次连接已发送过扫描请求，请查看候选列表');
       }
       const deadline = Math.min(Date.now() + 2000, operationDeadlineMs ?? Infinity);
       let manualTask = false;
+      let waited = false;
       while (true) {
-        if (token.isCancelled()) {
+        if (token.isCancelled() || !isCurrent()) {
           return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体扫描已取消');
         }
         const state = this.session.snapshot();
         const flight = this.flight.snapshot();
         const telemetry = state.telemetry;
         if (!this.isOrdinarySubjectHover(state, flight)) {
-          return failure<string>(ErrorLayer.TASK, 'SUBJECT_HOVER_REQUIRED', '请普通起飞并保持悬停，确认视频和飞行状态持续更新');
+          // Takeoff handover is not instantaneous: the aircraft may still report a
+          // transition state a few seconds after the takeoff acknowledgement. Wait out
+          // the remaining budget instead of failing the request on the first sample;
+          // the condition itself is never relaxed.
+          if (Date.now() >= deadline) {
+            return failure<string>(ErrorLayer.TASK, 'SUBJECT_HOVER_REQUIRED', '请普通起飞并保持悬停，确认视频和飞行状态持续更新');
+          }
+          if (!waited) {
+            waited = true;
+            this.log(`自动主体扫描：悬停尚未就绪，等待至多${Math.max(0, deadline - Date.now())}ms，` +
+              `模式=${telemetry.flight?.modeRaw ?? '未知'}，任务=${telemetry.task?.payloadHex ?? '未知'}`);
+          }
+          await new Promise<void>((resolve: () => void) => setTimeout(resolve, 100));
+          continue;
         }
         const count = telemetry.subject?.candidateCount;
         manualTask = telemetry.task !== undefined && [0, 5].includes(telemetry.task.phaseRaw) && telemetry.task.modeRaw === 9;
@@ -851,16 +969,17 @@ export class AppController {
         return failure<string>(ErrorLayer.TASK, 'SUBJECT_SCAN_TIMEOUT', '自动寻人已达到总时限');
       }
       this.hoverScanAttempted = true;
+      if (token.isCancelled() || !isCurrent()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体扫描已取消或确认已过期');
       if (manualTask || restart) {
         const requested = Date.now();
         const sessionId = this.session.sessionId();
         const stopped = await this.session.requestNative(0x92, 0x23, 0x15, new Uint8Array(0),
           Math.min(1000, (operationDeadlineMs ?? Infinity) - Date.now()), token);
-        if (token.isCancelled() || stopped === undefined || stopped.length !== 1 || stopped[0] !== 0) {
+        if (token.isCancelled() || !isCurrent() || stopped === undefined || stopped.length !== 1 || stopped[0] !== 0) {
           return failure<string>(ErrorLayer.TASK, 'SUBJECT_STOP_UNCONFIRMED', '飞机未确认进入可选人状态');
         }
         const scanDeadline = Math.min(Date.now() + 4000, operationDeadlineMs ?? Infinity);
-        while (!token.isCancelled() && this.session.sessionId() === sessionId && Date.now() < scanDeadline) {
+        while (!token.isCancelled() && isCurrent() && this.session.sessionId() === sessionId && Date.now() < scanDeadline) {
           const state = this.session.snapshot();
           const task = state.telemetry.task;
           const subject = state.telemetry.subject;
@@ -874,7 +993,7 @@ export class AppController {
       }
       const reply = await this.session.requestNative(0x92, 0x0a, 0xba, new Uint8Array([1, 3, 0]),
         Math.min(1000, (operationDeadlineMs ?? Infinity) - Date.now()), token);
-      if (token.isCancelled()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体扫描已取消');
+      if (token.isCancelled() || !isCurrent()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体扫描已取消');
       if (reply === undefined || reply.length !== 1 || reply[0] !== 0) {
         return failure<string>(ErrorLayer.TASK, 'SUBJECT_SCAN_UNCONFIRMED', '飞机未确认扫描请求，请查看后续候选回传');
       }
@@ -906,7 +1025,8 @@ export class AppController {
   }
 
   private async requestSubjectSelection(token: CancellationToken, targetId?: number,
-    operationDeadlineMs?: number): Promise<OperationResult<string>> {
+    operationDeadlineMs?: number, isCurrent: () => boolean = (): boolean => true): Promise<OperationResult<string>> {
+      if (!isCurrent()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体操作已取消或确认已过期');
       const state = this.session.snapshot();
       const telemetry = state.telemetry;
       const subject = telemetry.subject;
@@ -936,13 +1056,13 @@ export class AppController {
       this.selectedSubjectId = undefined;
       const reply = await this.session.requestNative(0x92, 0x0a, 0xba, payload,
         Math.min(1000, (operationDeadlineMs ?? Infinity) - Date.now()), token);
-      if (token.isCancelled()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体操作已取消');
+      if (token.isCancelled() || !isCurrent()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体操作已取消或确认已过期');
       if (reply === undefined || reply.length !== 1 || reply[0] !== 0) {
         return failure<string>(ErrorLayer.TASK, 'SUBJECT_UNCONFIRMED', '飞机未确认主体操作');
       }
       if (targetId === undefined) return success('飞机已确认取消请求');
       const deadline = Date.now() + 2000;
-      while (!token.isCancelled() && this.session.isReliableLinkFresh() && Date.now() < deadline) {
+      while (!token.isCancelled() && isCurrent() && this.session.isReliableLinkFresh() && Date.now() < deadline) {
         const latest = this.session.snapshot().telemetry.subject;
         if (latest !== undefined && (latest.detectionAt ?? -1) >= requested &&
           (latest.trackingAt ?? -1) >= requested && latest.selectedIdCandidate === targetId &&
@@ -952,9 +1072,41 @@ export class AppController {
         }
         await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
       }
-      if (token.isCancelled()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体操作已取消');
+      if (token.isCancelled() || !isCurrent()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体操作已取消或确认已过期');
       return failure<string>(ErrorLayer.TASK, 'SUBJECT_TRACK_UNCONFIRMED', '飞机已确认选择请求，但尚未回传匹配编号的跟踪框');
   }
+  // Experiment only: measures whether on-device face comparison can tell the roster
+  // apart in real drone frames. It never changes the selection path or flight state.
+  async runFaceProbe(label: string = '小袁'): Promise<void> {
+    if (this.busyValue) { this.faceProbeReport = '当前操作未结束，请稍后再试'; this.emit(); return; }
+    if (this.video.snapshot().state !== 'live') {
+      this.faceProbeReport = '实时图传尚未就绪，请等画面稳定后再试'; this.emit(); return;
+    }
+    this.faceProbeReport = '正在取帧…'; this.emit();
+    try {
+      const frame = await this.captureVlmFrame(undefined, undefined, undefined, true);
+      const rgba = frame.rgba;
+      if (rgba === undefined) throw new Error('取帧未返回原始像素');
+      const candidates = frame.candidates;
+      if (candidates.length === 0) throw new Error('当前画面没有候选人体，请等飞机看到人');
+      this.faceProbeReport = `正在加载『${label}』的参考照片…`; this.emit();
+      const reference = await this.referencePhotos.read(label);
+      if (reference === undefined) throw new Error('参考照片不可用');
+      const comma = reference.indexOf(',');
+      if (comma < 0) throw new Error('参考照片编码异常');
+      const jpeg = new util.Base64Helper().decodeSync(reference.substring(comma + 1));
+      await this.faceProbe.loadReference(label, jpeg);
+      this.faceProbeReport = `已取得 ${candidates.length} 个候选，正在比对…`; this.emit();
+      const report = await this.faceProbe.run({ rgba: rgba, width: frame.width, height: frame.height }, candidates);
+      this.faceProbeReport = formatProbeReport(report);
+    } catch (error) {
+      this.faceProbeReport = `人脸比对实验失败：${asError(error).message}`;
+    } finally {
+      this.log(`人脸比对实验：${this.faceProbeReport.replace(/\n/g, ' / ')}`);
+      this.emit();
+    }
+  }
+
   async disconnect(): Promise<void> {
     this.connectionEpoch++;
     this.captureMedia.reset();
@@ -1289,15 +1441,16 @@ export class AppController {
   }
 
   async captureAgentObservation(waitForScan: boolean = true, frameDeadlineMs?: number,
-    minCapturedAtMs?: number, checkCurrent?: () => void): Promise<AgentObservation> {
+    minCapturedAtMs?: number, checkCurrent?: () => void, publish: boolean = true,
+    includeImage: boolean = true, keepRaw: boolean = false): Promise<AgentObservation> {
     const sessionId = this.session.sessionId();
     const generation = this.flight.snapshot().generation;
     const controlGeneration = this.agentGeneration;
-    this.pendingAgentAction = undefined;
+    if (publish) this.pendingAgentAction = undefined;
     if (waitForScan) await this.waitForAutomaticSubjectScan();
     let frame: VlmFrame | undefined;
-    if (this.video.snapshot().state === 'live') {
-      try { frame = await this.captureVlmFrame(frameDeadlineMs, minCapturedAtMs, checkCurrent); }
+    if (includeImage && this.video.snapshot().state === 'live') {
+      try { frame = await this.captureVlmFrame(frameDeadlineMs, minCapturedAtMs, checkCurrent, keepRaw); }
       catch (error) {
         this.log(`动作请求未附图像：${asError(error).message}`);
         if (minCapturedAtMs !== undefined) throw error as Error;
@@ -1314,11 +1467,14 @@ export class AppController {
     const native = this.nativeTasks.snapshot();
     const telemetry = state.telemetry;
     const requestedAtMs = Date.now();
-    this.pendingAgentAction = undefined;
-    this.agentFeedback = '';
-    this.latestAgentRequestId = `${sessionId}-${generation}-${requestedAtMs}-${++this.agentRequestSequence}`;
+    const requestId = `${sessionId}-${generation}-${requestedAtMs}-${++this.agentRequestSequence}`;
+    if (publish) {
+      this.pendingAgentAction = undefined;
+      this.agentFeedback = '';
+      this.latestAgentRequestId = requestId;
+    }
     return {
-      requestId: this.latestAgentRequestId,
+      requestId: requestId,
       sessionId: sessionId, flightGeneration: generation, controlGeneration: controlGeneration,
       requestedAtMs: requestedAtMs, frame: frame,
       context: {
@@ -1330,7 +1486,8 @@ export class AppController {
         cameraIdle: (telemetry.cameraAgeMs ?? Infinity) <= 1000 && telemetry.camera?.recordingCandidate === false,
         recording: telemetry.camera?.recordingCandidate ?? this.camera.snapshot().recordingRequested,
         radiusMeters: this.nativeConfig.radiusMeters, framing: this.nativeConfig.framing,
-        zoom: this.nativeConfig.zoom, retreat: this.nativeConfig.retreat, movementSeconds: this.defaultMovementSeconds
+        zoom: this.nativeConfig.zoom, retreat: this.nativeConfig.retreat, movementSeconds: this.defaultMovementSeconds,
+        referenceLabels: knownLabelList()
       }
     };
   }
@@ -1392,7 +1549,12 @@ export class AppController {
     return this.performAgentAction(pending.observation, pending.command);
   }
 
-  cancelAgentAction(): void {
+  cancelAgentAction(includeFlightWork: boolean = false): void {
+    if (!includeFlightWork && this.isGimbalActionActive()) {
+      this.stopGimbal('取消云台动作'); return;
+    }
+    this.stopGimbal('取消控制请求');
+    this.cancelControlIntent();
     this.subjectSearchToken?.cancel(); this.subjectSearch?.cancel();
     this.movementSequenceToken?.cancel();
     this.captureRecoveryToken?.cancel();
@@ -1477,6 +1639,10 @@ export class AppController {
     videoSequence?: number): Promise<AgentOutcome> {
     this.ensureAgentObservation(observation, command);
     if (command.action === 'none') return { message: command.message ?? '请说一个明确的动作' };
+    if (command.action === 'gimbal') return this.executeGimbalAction(command.direction as GimbalDirection, command.seconds as number);
+    if (command.action === 'gimbal_stop') {
+      this.stopGimbal('VLM停止云台'); return { message: '已停止云台续发' };
+    }
     if (command.action === 'takeoff' || command.action === 'land') return this.performVoiceFlightAction(command.action);
     if (command.action === 'stop' || command.action === 'record_stop') {
       if (command.action === 'stop') await this.center();
@@ -1505,6 +1671,8 @@ export class AppController {
   }
 
   async executeLocalFlightVoice(text: string): Promise<AgentOutcome | undefined> {
+    const gimbal = await this.executeGimbalVoice(text);
+    if (gimbal !== undefined) return gimbal;
     const stop = parseDirectStopVoice(text);
     if (stop !== undefined) {
       if (stop === 'stop') await this.center();
@@ -1573,11 +1741,22 @@ export class AppController {
   }
 
   async runCloudVoiceRequest(description: string): Promise<AgentOutcome> {
+    if (this.busyValue || this.pendingAgentAction !== undefined || this.subjectSearch?.snapshot().active === true ||
+      this.groundDolly?.snapshot().active === true || this.closeupSequence?.snapshot().active === true ||
+      ((this.latestAgentRequestId?.length ?? 0) > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId)) {
+      const independent = await this.classifyAlongsideWork(description);
+      if (independent !== undefined) return independent;
+    }
     await this.interruptSubjectSearchForControl();
     if (this.closeupSequence?.snapshot().active !== true) this.retireCloseup();
+    // The recognised wording is the only evidence that can separate a mis-heard name
+    // from a model mistake, so both the raw and the normalised text are recorded.
+    this.log(`语音识别=${description}`);
     const normalized = normalizeDroneUtterance(description);
-    if (normalized !== description) this.log('已纠正语音中的希区柯克同音词，保留原始用户消息');
-    description = normalized;
+    if (normalized !== description) {
+      this.log(`语音已规整=${normalized}`);
+      description = normalized;
+    }
     // Intent classification can use an already available image, but must not wait
     // for subject scanning. Only an authorized shoot enters subject preparation.
     const observation = await this.captureAgentObservation(false);
@@ -1592,16 +1771,35 @@ export class AppController {
       this.log(`云端意图阶段=${observation.purpose ?? '普通动作'}，地面停桨=${grounded}，` +
         `空中=${observation.context.airborne}，飞行状态新鲜=${observation.context.flightStateFresh}，候选=${observation.frame?.candidates.length ?? 0}`);
       const response = await this.requestCloudAgentAction(observation, description);
-      if (isSelfSubjectRequest(description) && response.command !== undefined &&
-        ['photo', 'record_start'].includes(response.command.action)) {
-        // An explicit self target must use reference selection even if the model omits the subject flag.
-        response.command.subjectRequired = true;
+      if (response.command?.referenceLabel !== undefined) {
+        // Freeze the roster label for the whole scan; later frames must reuse it verbatim
+        // and may not re-derive it from new wording or a different visible person.
+        observation.referenceLabel = response.command.referenceLabel;
+        this.log(`标签冻结 label=${observation.referenceLabel} 来源=云端 action=${response.command.action}`);
+      } else if (isSelfSubjectRequest(description) && response.command !== undefined) {
+        // Safety net only: the cloud now maps first-person wording to 小袁 itself. This
+        // branch covers a model reply that classified the action but dropped the label.
+        if (['photo', 'record_start'].includes(response.command.action)) response.command.subjectRequired = true;
+        observation.referenceLabel = SELF_LABEL;
+        this.log(`标签冻结 label=${SELF_LABEL} 来源=本地兜底（云端未返回 referenceLabel）` +
+          ` action=${response.command.action}`);
+      } else if (response.command !== undefined && actionNeedsSubjectSelection(response.command)) {
+        // Without the recognised wording there is no way to tell 「给小羽拍」 from a
+        // mis-recognised 「给我拍」. If the utterance literally named one of the saved
+        // people but the cloud returned no label, refuse instead of silently selecting
+        // somebody else — a wrong target costs a full scan cycle and a wrong photo.
+        const named = rosterLabelInText(description);
+        if (named !== undefined) {
+          this.log(`云端未返回称呼但语音提到『${named}』，已拒绝按描述选人`);
+          throw new Error(`没有听清你要拍谁：语音里出现了「${named}」，但没有确认称呼，请再说一次`);
+        }
+        this.log(`未冻结标签，按描述走云端选人 action=${response.command.action}`);
       }
       const pendingSubject = this.groundDolly.snapshot();
       const replacingSubject = response.command?.action === 'select_subject' &&
         ['confirm', 'plan'].includes(pendingSubject.stage);
       if (pendingSubject.active && !replacingSubject &&
-        !['stop', 'land', 'record_stop', 'none'].includes(response.command?.action ?? '')) {
+        !['stop', 'land', 'record_stop', 'none', 'gimbal', 'gimbal_stop'].includes(response.command?.action ?? '')) {
         throw new Error('拍摄流程进行中，请确认主体，或取消、降落后重试');
       }
       if (response.command !== undefined && actionNeedsSubjectSelection(response.command)) {
@@ -1612,6 +1810,41 @@ export class AppController {
       }
       return await this.acceptAgentResponse(observation, response);
     } finally { this.finishAgentObservation(observation.requestId); }
+  }
+
+  private async classifyAlongsideWork(description: string): Promise<AgentOutcome | undefined> {
+    if (this.controlIntentOwner !== undefined) throw new Error('已有独立云台意图请求正在处理');
+    // Do not compete with a search/cloud request for its image or owner. When
+    // only a confirmation is pending, retain normal visual retargeting input.
+    const visualRequestActive = this.subjectSearch?.snapshot().active === true ||
+      ((this.latestAgentRequestId?.length ?? 0) > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId);
+    const observation = await this.captureAgentObservation(false, undefined, undefined, undefined, false, !visualRequestActive);
+    if (this.controlIntentOwner !== undefined) throw new Error('已有独立云台意图请求正在处理');
+    observation.purpose = observation.context.flightStateFresh && !observation.context.airborne &&
+      this.session.snapshot().telemetry.flight?.motorsOn === false ? 'ground_dolly_intent' : 'shoot_intent';
+    this.controlIntentOwner = observation.requestId;
+    try {
+      const isCurrent = (): boolean => this.controlIntentOwner === observation.requestId &&
+        observation.controlGeneration === this.agentGeneration && observation.sessionId === this.session.sessionId() &&
+        observation.flightGeneration === this.flight.snapshot().generation && this.session.isReliableLinkFresh();
+      const response = await this.requestCloudAgentAction(observation, description, undefined, true);
+      if (!isCurrent()) throw new Error('云台意图请求已取消或飞机会话发生变化');
+      validateAgentResponse(response, observation, this.session.sessionId(), this.flight.snapshot().generation, Date.now());
+      const command = response.command as AgentAction;
+      this.ensureAgentObservation(observation, command);
+      if (['gimbal', 'gimbal_stop', 'none', 'stop', 'land', 'record_stop'].includes(command.action)) {
+        return this.performAgentAction(observation, command);
+      }
+      // A flight/task request is re-observed through its normal path only
+      // after any automatic search relinquishes its flight controls.
+      return undefined;
+    } finally {
+      if (this.controlIntentOwner === observation.requestId) this.controlIntentOwner = undefined;
+    }
+  }
+
+  private cancelControlIntent(): void {
+    this.controlIntentOwner = undefined; this.controlIntentVlm?.cancelPending();
   }
 
   private async beginSubjectTask(description: string, command: AgentAction,
@@ -1638,6 +1871,7 @@ export class AppController {
     }
     this.ensureAgentObservation(observation, command);
     const intent: AgentAction = { action: command.action };
+    if (command.referenceLabel !== undefined) intent.referenceLabel = command.referenceLabel;
     if (command.action === 'dolly_zoom') {
       intent.framing = command.framing ?? (command.recipe === 'dolly_circle' ? '半身' : observation.context.framing);
       intent.zoom = command.zoom ?? (command.recipe === 'dolly_circle' ? 3 : observation.context.zoom);
@@ -1653,6 +1887,7 @@ export class AppController {
     const command: AgentAction = { action: original.action };
     if (selection.subjectId !== undefined) command.subjectId = selection.subjectId;
     else if (['photo', 'record_start', 'select_subject'].includes(original.action)) command.subjectRequired = true;
+    if (original.referenceLabel !== undefined) command.referenceLabel = original.referenceLabel;
     if (original.action === 'dolly_zoom') {
       if (original.framing !== undefined) command.framing = original.framing;
       if (original.zoom !== undefined) command.zoom = original.zoom;
@@ -1738,7 +1973,7 @@ export class AppController {
 
   private async interruptSubjectSearchForControl(): Promise<void> {
     if (this.subjectSearch?.snapshot().active !== true) return;
-    this.cancelAgentAction();
+    this.cancelAgentAction(true);
     if (this.flight.snapshot().movementActive) {
       agentResult(await this.flight.centerSticks());
       const deadline = Date.now() + 1000;
@@ -1805,11 +2040,30 @@ export class AppController {
   private async settleSubjectSearch(check: () => void, deadlineMs: number): Promise<number> {
     let since = Date.now();
     let deadline = Math.min(deadlineMs, since + 5000);
+    let transientSince: number | undefined;
     while (Date.now() < deadline) {
       if (await this.waitForSubjectSearchPicture(check, deadlineMs)) {
         since = Date.now(); deadline = Math.min(deadlineMs, since + 5000);
       }
-      this.ensureSubjectSearchCurrent(check, deadlineMs);
+      try {
+        this.ensureSubjectSearchCurrent(check, deadlineMs);
+        transientSince = undefined;
+      } catch (error) {
+        // A brief aircraft-side transition report must not end the whole search. Wait for
+        // it to clear inside a bounded window, and record the exact mode and task payload,
+        // because those numbers are the only evidence when the aircraft reports a state
+        // the app does not expect.
+        if (!transientHoverState(asError(error))) throw error as Error;
+        const now = Date.now();
+        transientSince = transientSince ?? now;
+        if (now - transientSince > HOVER_TRANSIENT_GRACE_MS) throw error as Error;
+        const state = this.session.snapshot().telemetry;
+        this.log(`自动寻人：悬停状态短暂变化，模式=${state.flight?.modeRaw ?? '未知'}，` +
+          `任务=${state.task?.payloadHex ?? '未知'}，等待恢复`);
+        since = now;
+        await new Promise<void>((resolve: () => void) => setTimeout(resolve, 100));
+        continue;
+      }
       const telemetry = this.session.snapshot().telemetry;
       if (Date.now() - since >= 500 && (telemetry.flight?.observedAtMs ?? -1) >= since &&
         (telemetry.task?.observedAtMs ?? -1) >= since && (telemetry.camera?.observedAtMs ?? -1) >= since &&
@@ -1865,17 +2119,58 @@ export class AppController {
     }
   }
 
+  // Runs the on-device 1:1 comparison for a frozen roster label. Returning undefined
+  // means the local path is unavailable, so the caller keeps the cloud selection.
+  private async selectByReference(frame: VlmFrame, ground: AgentObservation,
+    check: () => void): Promise<ReferencePick | undefined> {
+    const label = ground.referenceLabel;
+    const rgba = frame.rgba;
+    if (label === undefined || rgba === undefined || frame.candidates.length === 0) return undefined;
+    try {
+      const reference = await this.referencePhotos.read(label);
+      if (reference === undefined) return undefined;
+      const comma = reference.indexOf(',');
+      if (comma < 0) return undefined;
+      const jpeg = new util.Base64Helper().decodeSync(reference.substring(comma + 1));
+      await this.faceProbe.loadReference(label, jpeg);
+      check();
+      const report = await this.faceProbe.run({ rgba: rgba, width: frame.width, height: frame.height },
+        frame.candidates);
+      if (!report.ok) {
+        this.log(`端侧比对不可用，回落云端：${report.message}`);
+        return undefined;
+      }
+      check();
+      const pick = pickReferenceMatch(report.candidates);
+      const detail = report.candidates.map((item: ProbeCandidateResult): string =>
+        `#${item.id}=${item.similarity.toFixed(3)}(${item.faceWidth}x${item.faceHeight}px)`).join(' ');
+      this.log(`端侧比对『${label}』：${detail} → ${pick.status}` +
+        (pick.subjectId === undefined ? '' : ` #${pick.subjectId}`));
+      this.agentFeedback = pick.status === 'found' ?
+        `端侧比对『${label}』命中 #${pick.subjectId}（相似度 ${pick.similarity.toFixed(2)}）` :
+        pick.status === 'ambiguous' ? pick.message : `画面中未找到『${label}』`;
+      this.emit();
+      return pick;
+    } catch (error) {
+      this.log(`端侧比对失败，回落云端：${asError(error).message}`);
+      return undefined;
+    }
+  }
+
   private async findSubjectForTask(text: string, ground: AgentObservation, entry: 'ground' | 'hover',
     inferred: AgentAction | undefined, check: () => void): Promise<AgentAction> {
     let selectedObservation: AgentObservation | undefined;
     let firstView = true;
     let settledAt = Date.now();
     const initialPictureRevision = this.subjectSearchPictureRevision ?? 0;
+    const roster = ground.referenceLabel;
     const search = new AutoSubjectSearch((): void => {
       const progress = this.subjectSearch?.snapshot();
       if (this.subjectSearch !== search || progress === undefined) return;
-      this.agentFeedback = progress.message; this.autoScanMessage = progress.message;
-      this.log(`自动寻人：阶段=${progress.stage}，自转次数=${progress.turns}，${progress.message}`);
+      const message = roster === undefined ? progress.message : `按『${roster}』寻找：${progress.message}`;
+      this.agentFeedback = message; this.autoScanMessage = message;
+      this.log(`自动寻人：阶段=${progress.stage}，自转次数=${progress.turns}，${progress.message}` +
+        (roster === undefined ? '' : `，参考称呼=${roster}`));
       this.emit();
     });
     this.subjectSearch = search;
@@ -1898,7 +2193,8 @@ export class AppController {
         let observation: AgentObservation | undefined;
         try {
           observation = await this.captureAgentObservation(false, pictureDeadline ?? deadline, settledAt,
-            (): void => this.ensureSubjectSearchCurrent(check, deadline, false, true));
+            (): void => this.ensureSubjectSearchCurrent(check, deadline, false, true),
+            true, true, ground.referenceLabel !== undefined);
           this.ensureSubjectSearchCurrent(check, deadline, false, true);
           if (this.video.snapshot().stats?.decoderEpoch !== epoch || searchPictureNeedsRecovery(this.video.snapshot())) {
             throw new SubjectSearchFrameUnavailable('decoder_changed', '寻人取帧期间画面已变化，等待新画面');
@@ -1918,8 +2214,19 @@ export class AppController {
           this.log(`寻人选人样本：画面时间=${frame.capturedAtMs}，候选=${frame.candidates.length}，入口=${entry}`);
           if (frame.candidates.length === 0) return { status: 'not_found' };
           observation.purpose = 'subject_selection';
+          observation.referenceLabel = ground.referenceLabel;
           let selected: AgentAction;
-          if (canReuse && inferred !== undefined) {
+          // A frozen roster label resolves on device first. Undefined means the local path
+          // is unavailable and the cloud selection below stays exactly as it was.
+          const localPick = await this.selectByReference(frame, ground, check);
+          if (localPick !== undefined && localPick.status === 'not_found') return { status: 'not_found' };
+          if (localPick !== undefined && (localPick.status === 'ambiguous' || localPick.subjectId === undefined)) {
+            return { status: 'ambiguous', message: localPick.message };
+          }
+          if (localPick !== undefined && localPick.subjectId !== undefined) {
+            this.ensureAgentObservation(observation, { action: 'select_subject', subjectId: localPick.subjectId });
+            selected = { action: 'select_subject', subjectId: localPick.subjectId };
+          } else if (canReuse && inferred !== undefined) {
             this.ensureAgentObservation(ground, inferred);
             selected = { action: 'select_subject', subjectId: inferred.subjectId };
             this.log(`复用本次云端选人结果并核对新画面：主体 #${inferred.subjectId}`);
@@ -2080,6 +2387,167 @@ export class AppController {
     try { return await this.groundDolly.start(description, intent, port, entry); }
     catch (error) {
       this.log(`拍摄准备失败：${asError(error).message}`);
+      throw asError(error);
+    }
+  }
+
+  logManualSubjectTap(message: string): void {
+    this.log(`手动主体点击：${message}`);
+  }
+
+  async refreshSubjectTaskCandidates(context: ManualSubjectContext): Promise<AgentOutcome> {
+    const confirmation = this.groundDolly.snapshot();
+    if (confirmation.stage !== 'confirm') throw new Error('请在主体确认界面刷新候选');
+    this.ensureDollyHoverReady();
+    const displayedAge = Date.now() - context.detectionAtMs;
+    if (!Number.isSafeInteger(context.detectionAtMs) || displayedAge < 0 || displayedAge > 500 ||
+      !Number.isSafeInteger(context.decoderEpoch) || context.decoderEpoch < 0) {
+      throw new Error('点击的候选画面已过期，请等待更新后重试');
+    }
+    const controlGeneration = this.agentGeneration;
+    const deadline = Date.now() + 6000;
+    const renderedBefore = this.video.snapshot().stats.renderedFrames;
+    const contextCurrent = (): boolean => {
+      const state = this.session.snapshot();
+      const telemetry = state.telemetry;
+      const flight = this.flight.snapshot();
+      const camera = this.camera.snapshot();
+      const preview = this.video.snapshot();
+      const task = telemetry.task;
+      return this.agentGeneration === controlGeneration && state.generation === context.sessionGeneration &&
+        flight.generation === context.flightGeneration && preview.stats.decoderEpoch === context.decoderEpoch &&
+        state.phase === 'ready' && state.deviceVerified && this.session.isReliableLinkFresh() &&
+        (state.downlinkAgeMs ?? Infinity) >= 0 && (state.downlinkAgeMs ?? Infinity) <= 1000 &&
+        !flight.landRequested && !flight.landSent && !flight.movementActive &&
+        flight.takeoffAcknowledged && !flight.nativeTaskMayFly && !this.nativeTasks.activeOrUnknown() &&
+        (telemetry.flightAgeMs ?? Infinity) >= 0 && (telemetry.flightAgeMs ?? Infinity) <= 1000 &&
+        telemetry.flight?.airborne === true && telemetry.flight.motorsOn === true &&
+        [6, 15, 26].includes(telemetry.flight.modeRaw) &&
+        (telemetry.taskAgeMs ?? Infinity) >= 0 && (telemetry.taskAgeMs ?? Infinity) <= 1000 && task !== undefined &&
+        ((task.phaseRaw === 0 && task.modeRaw === 0) || ([0, 5].includes(task.phaseRaw) && task.modeRaw === 9)) &&
+        (telemetry.cameraAgeMs ?? Infinity) >= 0 && (telemetry.cameraAgeMs ?? Infinity) <= 1000 &&
+        telemetry.camera?.recordingCandidate === false && !camera.operationActive && !camera.recordingRequested &&
+        preview.state === 'live' && preview.stats.running && !preview.stats.waitingForKey &&
+        !preview.stats.recoveryPaused && Number.isFinite(preview.stats.lastRenderedAgeMs) &&
+        preview.stats.lastRenderedAgeMs >= 0 && preview.stats.lastRenderedAgeMs <= 1000;
+    };
+    if (!contextCurrent()) throw new Error('候选画面或飞机状态已变化，请等待更新后重试');
+    this.log(`手动候选刷新开始：原主体=${confirmation.subjectId ?? '无'}，会话=${context.sessionGeneration}，` +
+      `飞行轮次=${context.flightGeneration}，解码轮次=${context.decoderEpoch}，截止=${deadline}`);
+    try {
+      const result = await this.groundDolly.refreshSubjectCandidates(async (isCurrent: () => boolean): Promise<void> => {
+        const valid = (): boolean => isCurrent() && contextCurrent() && Date.now() < deadline;
+        let refreshError = '当前操作尚未结束，未刷新候选';
+        await this.run<string>('刷新手动候选', async (token: CancellationToken): Promise<OperationResult<string>> => {
+          const check = (): void => {
+            if (token.isCancelled() || !valid()) throw new Error('候选刷新已取消、过期或画面/飞机状态已变化');
+          };
+          try {
+            check();
+            let requested = Date.now();
+            agentResult(await this.requestSubjectSelection(token, undefined, deadline, valid));
+            check(); this.log('手动候选刷新：取消锁定已获回复，等待普通悬停和新候选');
+            let scanRestored = false;
+            while (Date.now() < deadline) {
+              check();
+              const state = this.session.snapshot();
+              const subject = state.telemetry.subject;
+              const ordinary = this.isOrdinarySubjectHover(state, this.flight.snapshot()) && subject?.tracking !== true &&
+                (state.telemetry.flight?.observedAtMs ?? -1) >= requested;
+              if (ordinary && subject?.scanStateRaw !== 1 && !scanRestored) {
+                scanRestored = true; requested = Date.now();
+                this.log('手动候选刷新：已确认普通悬停，恢复候选扫描');
+                agentResult(await this.requestHoverSubjectScan(token, true, deadline, valid));
+                check(); continue;
+              }
+              const preview = this.video.snapshot();
+              if (ordinary && state.telemetry.task?.phaseRaw === 0 && state.telemetry.task.modeRaw === 0 &&
+                state.telemetry.task.observedAtMs >= requested && subject?.scanStateRaw === 1 &&
+                (subject.scanObservedAt ?? -1) > requested && (subject.detectionAt ?? -1) > requested &&
+                Number.isSafeInteger(renderedBefore) && preview.stats.renderedFrames > renderedBefore &&
+                manualSubjectCandidates(confirmation, subject, preview, Date.now()).length > 0) {
+                this.log(`手动候选刷新完成：候选=${subject.candidates.map((box: SubjectBox): number => box.id).join(',')}，` +
+                  `候选时间=${subject.detectionAt}，扫描时间=${subject.scanObservedAt}，等待用户重新点选`);
+                refreshError = ''; return success('候选已刷新，请再点击想拍的人');
+              }
+              await new Promise<void>((resolve: () => void) => setTimeout(resolve, Math.min(50, deadline - Date.now())));
+            }
+            throw new Error('刷新候选超时，请等待画面更新后重新点选或取消');
+          } catch (error) {
+            refreshError = asError(error).message;
+            return failure<string>(ErrorLayer.TASK, 'MANUAL_CANDIDATES_UNCONFIRMED', refreshError);
+          }
+        });
+        if (refreshError.length > 0) throw new Error(refreshError);
+        if (!valid()) throw new Error('候选刷新已取消或确认已过期');
+      });
+      this.agentFeedback = result.message; this.emit(); return result;
+    } catch (error) {
+      this.log(`手动候选刷新失败：${asError(error).message}`);
+      if (this.agentGeneration === controlGeneration && this.session.snapshot().generation === context.sessionGeneration &&
+        this.flight.snapshot().generation === context.flightGeneration && this.groundDolly.snapshot().stage === 'confirm') {
+        this.agentFeedback = asError(error).message; this.emit();
+      }
+      throw asError(error);
+    }
+  }
+
+  async reselectSubjectTaskTarget(pick: ManualSubjectPick): Promise<AgentOutcome> {
+    const confirmation = this.groundDolly.snapshot();
+    if (confirmation.stage !== 'confirm') throw new Error('请在主体确认界面点击候选人更换');
+    this.ensureDollyHoverReady();
+    const displayedAge = Date.now() - pick.detectionAtMs;
+    if (!Number.isSafeInteger(pick.subjectId) || pick.subjectId < 0 || pick.subjectId > 255 ||
+      !Number.isSafeInteger(pick.detectionAtMs) || displayedAge < 0 || displayedAge > 500 ||
+      !Number.isSafeInteger(pick.decoderEpoch) || pick.decoderEpoch < 0) {
+      throw new Error('点击的候选画面已过期，请等待新画面后再点选');
+    }
+    const controlGeneration = this.agentGeneration;
+    const contextCurrent = (): boolean => {
+      const state = this.session.snapshot();
+      const telemetry = state.telemetry;
+      const flight = this.flight.snapshot();
+      const camera = this.camera.snapshot();
+      const preview = this.video.snapshot();
+      return this.agentGeneration === controlGeneration && state.generation === pick.sessionGeneration &&
+        flight.generation === pick.flightGeneration && preview.stats.decoderEpoch === pick.decoderEpoch &&
+        state.phase === 'ready' && state.deviceVerified && this.session.isReliableLinkFresh() &&
+        (state.downlinkAgeMs ?? Infinity) >= 0 && (state.downlinkAgeMs ?? Infinity) <= 1000 &&
+        !flight.landRequested && !flight.landSent && !flight.movementActive &&
+        flight.takeoffAcknowledged && !flight.nativeTaskMayFly && !this.nativeTasks.activeOrUnknown() &&
+        (telemetry.flightAgeMs ?? Infinity) >= 0 && (telemetry.flightAgeMs ?? Infinity) <= 1000 &&
+        telemetry.flight?.airborne === true && telemetry.flight.motorsOn === true &&
+        [6, 26].includes(telemetry.flight.modeRaw) &&
+        (telemetry.taskAgeMs ?? Infinity) >= 0 && (telemetry.taskAgeMs ?? Infinity) <= 1000 &&
+        telemetry.task?.phaseRaw === 0 && telemetry.task.modeRaw === 0 &&
+        (telemetry.cameraAgeMs ?? Infinity) >= 0 && (telemetry.cameraAgeMs ?? Infinity) <= 1000 &&
+        telemetry.camera?.recordingCandidate === false && !camera.operationActive && !camera.recordingRequested &&
+        (telemetry.subject?.detectionAt ?? -Infinity) >= pick.detectionAtMs &&
+        manualSubjectCandidates(confirmation, telemetry.subject, preview, Date.now())
+          .some((box: SubjectBox): boolean => box.id === pick.subjectId);
+    };
+    if (!contextCurrent()) throw new Error('候选、画面或飞机状态已变化，请重新点击当前候选人');
+    try {
+      const result = await this.groundDolly.reselectSubject(pick.subjectId, async (isCurrent: () => boolean): Promise<void> => {
+        const valid = (): boolean => isCurrent() && contextCurrent();
+        let selectionError = '当前操作尚未结束，未更换主体';
+        await this.run<string>(`手动更换主体 #${pick.subjectId}`, async (token: CancellationToken) => {
+          if (!valid()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体改选已取消或画面已变化');
+          const selected = await this.requestSubjectSelection(token, pick.subjectId, undefined, valid);
+          selectionError = selected.ok ? '' : selected.error?.message ?? '未确认主体改选';
+          return selected;
+        });
+        if (selectionError.length > 0) throw new Error(selectionError);
+        if (!valid()) throw new Error('主体改选已取消或画面已变化，请重新确认');
+      });
+      this.agentFeedback = result.message; this.log(`手动主体改选完成：目标 #${pick.subjectId}，等待用户确认`); this.emit();
+      return { message: result.message, confirmationRequired: true, subjectId: pick.subjectId };
+    } catch (error) {
+      // The workflow guard owns cancellation; a late failure must not overwrite a newer request.
+      if (this.agentGeneration === controlGeneration && this.session.snapshot().generation === pick.sessionGeneration &&
+        this.flight.snapshot().generation === pick.flightGeneration && this.groundDolly.snapshot().stage === 'confirm') {
+        this.agentFeedback = asError(error).message; this.log(`手动主体改选失败：${this.agentFeedback}`); this.emit();
+      }
       throw asError(error);
     }
   }
@@ -2468,13 +2936,17 @@ export class AppController {
     this.closeupSequence?.reset(); this.closeupMedia?.clear();
   }
 
-  async requestCloudAgentAction(observation: AgentObservation, description: string, deadlineMs?: number): Promise<AgentResponse> {
+  async requestCloudAgentAction(observation: AgentObservation, description: string, deadlineMs?: number,
+    independent: boolean = false): Promise<AgentResponse> {
     await this.initializeCloudVlm();
     const isCurrent = (): boolean => observation.controlGeneration === this.agentGeneration &&
       observation.sessionId === this.session.sessionId() && observation.flightGeneration === this.flight.snapshot().generation &&
-      observation.requestId === this.latestAgentRequestId && this.session.snapshot().phase === 'ready';
+      (independent ? observation.requestId === this.controlIntentOwner : observation.requestId === this.latestAgentRequestId) &&
+      this.session.snapshot().phase === 'ready';
     const started = Date.now();
-    const response = await this.cloudVlm.request(observation, description, isCurrent, deadlineMs);
+    if (independent && this.controlIntentVlm === undefined) this.controlIntentVlm = new CloudVlmClient(this.cloudKeys);
+    const client = independent ? this.controlIntentVlm as CloudVlmClient : this.cloudVlm;
+    const response = await client.request(observation, description, isCurrent, deadlineMs);
     if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
     this.cloudVlmStatus = `手机直连DeepSeek · ${Date.now() - started}毫秒`; this.emit();
     return response;
@@ -2578,6 +3050,10 @@ export class AppController {
         this.agentFeedback = `小艺正在执行${agentActionLabel(command)}…`; this.emit();
         agentResult(await this.flight.move(command.direction as MovementDirection, command.seconds as number, token));
         return { message: `已完成${agentActionLabel(command)}并回中` };
+      case 'gimbal':
+        return this.executeGimbalAction(command.direction as GimbalDirection, command.seconds as number);
+      case 'gimbal_stop':
+        this.stopGimbal('VLM停止云台'); return { message: '已停止云台续发' };
       case 'move_sequence':
         return this.executeMovementSequence(observation, command, token);
       default: throw new Error('没有可执行的动作');
@@ -2817,24 +3293,47 @@ export class AppController {
     return { message: agentResult(await this.startNativeWithCapture(token, target, videoSequence)) };
   }
 
-  async captureVlmFrame(frameDeadlineMs?: number, minCapturedAtMs?: number, checkCurrent?: () => void): Promise<VlmFrame> {
+  async captureVlmFrame(frameDeadlineMs?: number, minCapturedAtMs?: number, checkCurrent?: () => void,
+    keepRaw: boolean = false): Promise<VlmFrame> {
     if (this.vlmFramePending) throw new Error('已有图传取帧请求正在处理');
+    if ((this.vlmFrameRetired ?? 0) >= 2) throw new Error('图像处理连续超时，旧请求尚未退出，请重启App后重试');
     if (this.video.snapshot().state !== 'live') {
       if (minCapturedAtMs !== undefined) throw new SubjectSearchFrameUnavailable('decoder_unready', '寻人画面暂未就绪，等待恢复');
       throw new Error('实时图传尚未就绪');
     }
     const sessionId = this.session.sessionId();
+    const sessionGeneration = this.session.snapshot().generation;
+    const flightGeneration = this.flight.snapshot().generation;
+    const controlGeneration = this.agentGeneration;
+    const owner = (this.vlmFrameOwner ?? 0) + 1;
+    this.vlmFrameOwner = owner;
+    const startedAt = Date.now();
+    const captureDeadline = Math.min(startedAt + 3000, frameDeadlineMs ?? Infinity);
+    let stage: string = 'native-readback';
+    let failedStage: string | undefined;
+    let active: boolean = true;
+    let settled: boolean = false;
+    let retired: boolean = false;
+    const timeoutError = (): Error => {
+      const message = `图传取帧超时（阶段=${stage}），本次请求已退出`;
+      return minCapturedAtMs === undefined ? new Error(message) :
+        new SubjectSearchFrameUnavailable(stage === 'native-readback' ? 'readback_timeout' : 'image_timeout', message);
+    };
     let before = this.session.snapshot().telemetry.subject;
     const decoderEpoch = this.video.snapshot().stats?.decoderEpoch;
     const checkReadback = (): void => {
+      if (!active || this.vlmFrameOwner !== owner || Date.now() >= captureDeadline) throw timeoutError();
       checkCurrent?.();
-      if (this.session.sessionId() !== sessionId || !this.session.isReliableLinkFresh()) throw new Error('取帧期间飞机会话已变化');
+      if (this.session.sessionId() !== sessionId || this.session.snapshot().generation !== sessionGeneration ||
+        this.flight.snapshot().generation !== flightGeneration || this.agentGeneration !== controlGeneration ||
+        !this.session.isReliableLinkFresh()) throw new Error('取帧期间飞机会话或控制状态已变化');
       if (minCapturedAtMs !== undefined && this.video.snapshot().stats?.decoderEpoch !== decoderEpoch) {
         throw new SubjectSearchFrameUnavailable('decoder_changed', '寻人取帧期间解码器已重置，请重新发起');
       }
     };
     this.vlmFramePending = true;
-    try {
+    this.log(`图传取帧开始：请求=${owner}，会话=${sessionId}/${sessionGeneration}，总限时=${captureDeadline - startedAt}ms`);
+    const capture = async (): Promise<VlmFrame> => {
       checkReadback();
       let ticket = nativeVideo.requestFrame();
       if (ticket === 0) {
@@ -2869,12 +3368,28 @@ export class AppController {
           }
         }
         if (frame.rgba.byteLength === 0) throw new Error('设备未提供可读取的解码帧');
-        const report = closestFrameSubjects(frame.capturedAtMs, before, this.session.snapshot().telemetry.subject);
-        if (report === undefined || report.detectionAt === undefined) throw new Error('没有时间匹配的候选回报');
+        const after = this.session.snapshot().telemetry.subject;
+        const report = closestFrameSubjects(frame.capturedAtMs, before, after);
+        if (report === undefined || report.detectionAt === undefined) {
+          this.log(`图传候选配对失败：请求=${owner}，帧时间=${frame.capturedAtMs}，` +
+            `取帧前候选时间=${before?.detectionAt ?? '无'}，取帧后候选时间=${after?.detectionAt ?? '无'}，` +
+            `前时间差=${before?.detectionAt === undefined ? '无' : Math.abs(frame.capturedAtMs - before.detectionAt)}ms，` +
+            `后时间差=${after?.detectionAt === undefined ? '无' : Math.abs(frame.capturedAtMs - after.detectionAt)}ms，匹配窗口=200ms`);
+          if (minCapturedAtMs !== undefined) {
+            throw new SubjectSearchFrameUnavailable('candidate_unmatched', '没有时间匹配的候选回报');
+          }
+          throw new Error('没有时间匹配的候选回报');
+        }
+        // Copy before marking: the drawn candidate boxes would otherwise pollute any
+        // downstream face analysis that asks for the raw frame.
+        const rawCopy = keepRaw ? frame.rgba.slice(0) : undefined;
         markVlmCandidates(frame.rgba, frame.width, frame.height, report.candidates);
+        stage = 'pixel-map';
         const pixels = await image.createPixelMap(frame.rgba, { size: { width: frame.width, height: frame.height },
           srcPixelFormat: image.PixelMapFormat.RGBA_8888, pixelFormat: image.PixelMapFormat.RGBA_8888 });
         try {
+          checkReadback();
+          stage = 'jpeg-encode';
           const packer = image.createImagePacker();
           try {
             const jpeg = await packer.packToData(pixels, { format: 'image/jpeg', quality: 85 });
@@ -2883,14 +3398,51 @@ export class AppController {
             if (this.session.sessionId() !== sessionId || !this.session.isReliableLinkFresh()) throw new Error('取帧期间飞机会话已变化');
             return { jpeg: jpeg, width: frame.width, height: frame.height, sessionId: sessionId,
               capturedAtMs: frame.capturedAtMs, candidatesObservedAtMs: report.detectionAt, candidates: report.candidates,
-              currentSubjectId: trackedSubjectId(report) };
-          } finally { await packer.release(); }
-        } finally { await pixels.release(); }
+              currentSubjectId: trackedSubjectId(report), rgba: rawCopy };
+          } catch (error) {
+            failedStage = failedStage ?? stage; throw asError(error);
+          } finally {
+            try { stage = 'packer-release'; await packer.release(); }
+            catch (error) { this.log(`图传取帧清理异常：请求=${owner}，阶段=${stage}，${asError(error).message}`); }
+          }
+        } catch (error) {
+          failedStage = failedStage ?? stage; throw asError(error);
+        } finally {
+          try { stage = 'pixel-release'; await pixels.release(); }
+          catch (error) { this.log(`图传取帧清理异常：请求=${owner}，阶段=${stage}，${asError(error).message}`); }
+        }
       }
       checkReadback();
       if (minCapturedAtMs !== undefined) throw new SubjectSearchFrameUnavailable('readback_timeout', '寻人取帧超时，未等到停稳后的新画面');
       throw new Error('实时图传取帧超时或会话已断开');
-    } finally { this.vlmFramePending = false; }
+    };
+    // Do not release a pixel map while native encoding may still be using it.
+    // A timed-out job drains in its own finally; it never owns a replacement job.
+    const work = capture();
+    const finished = (): void => {
+      settled = true;
+      if (retired) this.vlmFrameRetired = Math.max(0, (this.vlmFrameRetired ?? 0) - 1);
+    };
+    work.then(finished, finished);
+    let timer: number = -1;
+    const timeout = new Promise<VlmFrame>((_resolve, reject) => {
+      timer = setTimeout(() => reject(timeoutError()), Math.max(0, captureDeadline - Date.now()));
+    });
+    try {
+      const result = await Promise.race([work, timeout]);
+      checkReadback();
+      this.log(`图传取帧完成：请求=${owner}，耗时=${Date.now() - startedAt}ms`);
+      return result;
+    } catch (error) {
+      const detail = asError(error);
+      this.log(`图传取帧失败：请求=${owner}，会话=${sessionId}/${sessionGeneration}，阶段=${failedStage ?? stage}，` +
+        `耗时=${Date.now() - startedAt}ms，${detail.message}，堆栈=${detail.stack ?? '无'}`);
+      throw detail;
+    } finally {
+      active = false; clearTimeout(timer);
+      if (!settled) { retired = true; this.vlmFrameRetired = (this.vlmFrameRetired ?? 0) + 1; }
+      if (this.vlmFrameOwner === owner) this.vlmFramePending = false;
+    }
   }
 
   async takeoffForDollyDemo(): Promise<void> {
@@ -3143,6 +3695,8 @@ export class AppController {
   }
 
   private cancelOperations(): void {
+    this.cancelControlIntent();
+    this.gimbalControl?.stop('操作取消');
     this.subjectSearchToken?.cancel(); this.subjectSearch?.cancel();
     this.closeupSequence?.cancel();
     this.groundDolly?.cancel();
@@ -3239,6 +3793,10 @@ export class AppController {
   }
 
   private async executeVoice(command: VoiceCommand): Promise<void> {
+    if (command.kind === 'gimbal_stop') { this.stopGimbal('语音停止云台'); return; }
+    if (command.kind === 'gimbal') {
+      await this.executeGimbalAction(command.direction as GimbalDirection, command.durationSeconds as number); return;
+    }
     if (command.kind === 'land') return this.land();
     if (['center', 'circle_stop', 'follow_stop', 'dolly_stop'].includes(command.kind)) return this.center();
     if (command.kind === 'pause') { this.setVoiceEnabled(false); return this.center(); }
@@ -3346,6 +3904,16 @@ function agentResult<T>(result: OperationResult<T>): T {
 
 function asError(error: Object): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+// A single transient telemetry sample — a brief takeoff or landing handover report, for
+// example — must not abort a whole subject search. The settle loop tolerates it for this
+// bounded window before giving up.
+const HOVER_TRANSIENT_GRACE_MS = 2500;
+
+function transientHoverState(error: Error): boolean {
+  return error.message === '飞行任务尚未恢复悬停就绪，请等待任务结束后重试' ||
+    error.message === '当前主体跟踪尚未稳定，请等待新画面后重试';
 }
 
 export class AppRuntime {

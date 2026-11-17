@@ -2,7 +2,7 @@ import { MovementDirection } from '../protocol/StickCodec';
 export type VoiceCommandKind = 'takeoff' | 'takeoff_again' | 'land' | 'center' | 'confirm' | 'pause' | 'status' |
   'circle_prepare' | 'circle_start' | 'circle_stop' | 'circle_radius' | 'follow_prepare' | 'follow_start' |
   'follow_stop' | 'dolly_prepare' | 'dolly_start' | 'dolly_stop' | 'dolly_framing' | 'dolly_zoom' |
-  'dolly_retreat' | 'move' | 'photo' | 'record_start' | 'record_stop' | 'media_list' | 'download_photo' | 'download_video';
+  'dolly_retreat' | 'move' | 'gimbal' | 'gimbal_stop' | 'photo' | 'record_start' | 'record_stop' | 'media_list' | 'download_photo' | 'download_video';
 export type MotionUnit = 'seconds' | 'meters' | 'degrees';
 export interface VoiceCommand {
   kind: VoiceCommandKind; direction?: MovementDirection; durationSeconds?: number;
@@ -49,14 +49,14 @@ export class VoiceCommandAdapter {
     this.expire();
     const command = parseVoiceCommand(transcript);
     if (command === undefined) { this.cancelPending(); this.feedback = '未识别明确口令，未执行'; this.changed(); return undefined; }
-    if (command.kind === 'move' && command.usesDefaultDuration) {
+    if ((command.kind === 'move' || command.kind === 'gimbal') && command.usesDefaultDuration) {
       const seconds = this.movementDurationProvider?.() ?? 0.5;
-      if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 10) {
+      if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 10 || (command.kind === 'gimbal' && seconds < 0.1)) {
         this.cancelPending(); this.feedback = '滑块动作时长无效，未执行'; this.changed(); return undefined;
       }
       command.amount = seconds; command.durationSeconds = seconds; command.unit = 'seconds';
     }
-    if (this.busyProvider?.() && !['land', 'center', 'circle_stop', 'follow_stop', 'dolly_stop', 'record_stop', 'pause', 'status'].includes(command.kind)) {
+    if (this.busyProvider?.() && !['land', 'center', 'circle_stop', 'follow_stop', 'dolly_stop', 'record_stop', 'pause', 'status', 'gimbal', 'gimbal_stop'].includes(command.kind)) {
       this.cancelPending(); this.feedback = '当前操作未结束，未排队；可说“停止”或“降落”'; this.changed(); return undefined;
     }
     if (command.kind === 'confirm') return this.confirmPending(command.value);
@@ -111,6 +111,7 @@ const NAMED: NamedCommand[] = [
   { names: ['起飞'], kind: 'takeoff' }, { names: ['再次起飞'], kind: 'takeoff_again' },
   { names: ['降落', '立即降落'], kind: 'land' },
   { names: ['停止', '停下', '停一下', '回中', '悬停', '别动', '不要动', '取消动作', '停止移动'], kind: 'center' },
+  { names: ['停止云台', '停止转动云台', '停止镜头转动', '云台停止', '镜头停止转动'], kind: 'gimbal_stop' },
   { names: ['暂停语音', '关闭语音', '退出'], kind: 'pause' }, { names: ['状态'], kind: 'status' },
   { names: ['环绕', '开始环绕'], kind: 'circle_start' }, { names: ['准备环绕'], kind: 'circle_prepare' },
   { names: ['停止环绕', '结束环绕', '取消环绕'], kind: 'circle_stop' },
@@ -148,10 +149,24 @@ export function parseVoiceCommand(raw: string): VoiceCommand | undefined {
   let text = raw.replace(/[０-９]/g, (value: string) => `${value.charCodeAt(0) - 0xff10}`)
     .replace(/．/g, '.').replace(/\s+/g, '').toLowerCase().replace(/^[。，！!？?]+|[。，！!？?]+$/g, '');
   ['请', '无人机', '帮我'].forEach((prefix: string) => { if (text.startsWith(prefix)) text = text.slice(prefix.length); });
+  if (/[?？]/.test(raw) && /云台|镜头/.test(text)) return undefined;
   if (text === '确认') return { kind: 'confirm' };
   const confirms = ['确认起飞', '确认跟随', '确认环绕', '确认滑动变焦', '确认已落地再次起飞'];
   if (confirms.includes(text)) return { kind: 'confirm', value: ['takeoff', 'follow_start', 'circle_start', 'dolly_start', 'takeoff_again'][confirms.indexOf(text)] };
   for (let i = 0; i < NAMED.length; i++) if (NAMED[i].names.includes(text)) return { kind: NAMED[i].kind };
+  const gimbal = text.match(/^(?:云台|镜头)(向上转?|往上转?|上转|抬高|抬起|上抬|向下转?|往下转?|下转|压低|下压)(.*)$/);
+  if (gimbal !== null) {
+    const direction: MovementDirection = ['向上', '向上转', '往上', '往上转', '上转', '抬高', '抬起', '上抬'].includes(gimbal[1]) ? 'up' : 'down';
+    const suffix = gimbal[2];
+    if (['', '一点', '一下', '一点点'].includes(suffix)) {
+      return { kind: 'gimbal', direction: direction, amount: 0.5, unit: 'seconds', durationSeconds: 0.5, usesDefaultDuration: true };
+    }
+    const duration = suffix.match(/^([\d.零一二两三四五六七八九十点半]+)(?:秒|s)?$/);
+    if (duration === null) return undefined;
+    const seconds = parseVoiceNumber(duration[1]);
+    if (!Number.isFinite(seconds) || seconds < 0.1 || seconds > 10) return undefined;
+    return { kind: 'gimbal', direction: direction, amount: seconds, unit: 'seconds', durationSeconds: seconds };
+  }
   const framing = text.match(/^(?:设置景别|拍摄景别|景别)?(半身|全身|远景)$/);
   if (framing !== null) return { kind: 'dolly_framing', value: framing[1] };
   const zoom = text.match(/^(?:变焦倍率|倍率|变焦)(2|3|二|两|三)倍?$/);
@@ -182,6 +197,7 @@ export function parseVoiceCommand(raw: string): VoiceCommand | undefined {
   return undefined;
 }
 export function voiceCommandLabel(command: VoiceCommand): string {
+  if (command.kind === 'gimbal') return `云台${command.direction === 'up' ? '向上' : '向下'} ${command.durationSeconds ?? command.amount ?? 0.5} 秒`;
   if (command.kind === 'move') return `${command.direction} ${command.amount ?? .5} ${command.unit ?? 'seconds'}`;
   for (let i = 0; i < NAMED.length; i++) if (NAMED[i].kind === command.kind) return NAMED[i].names[0];
   return `${command.kind} ${command.value ?? command.radiusMeters ?? ''}`;

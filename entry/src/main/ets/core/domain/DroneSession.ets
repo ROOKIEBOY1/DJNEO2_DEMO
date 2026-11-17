@@ -12,10 +12,11 @@ import { DroneUdpChannel, DroneWifiSelection } from '../platform/DroneUdpChannel
 import { CancellationToken, ErrorLayer, failure, OperationResult, success } from './OperationResult';
 import { TelemetryObservation, TelemetrySnapshot, TelemetryStore } from './TelemetryStore';
 import { RegistrationExchange, RegistrationSnapshot } from '../transport/RegistrationExchange';
-import { ReliableTransport, ReliableTransportSnapshot } from '../transport/ReliableTransport';
+import { ReliableTransport, ReliableTransportSnapshot, sequenceReached } from '../transport/ReliableTransport';
 import { resequenceTunnels, RoutingSequenceSnapshot, RoutingSequenceStore } from '../transport/RoutingSequenceStore';
 import { AircraftProfileRuntime } from '../profile/AircraftProfileStore';
 import { buildVideoKeyframeRequest } from '../protocol/VideoKeyframeCodec';
+import { buildGimbalSpeedTunnel } from '../protocol/GimbalCodec';
 
 const LOG_DOMAIN: number = 0x0000;
 const LOG_TAG: string = 'NeoSession';
@@ -139,6 +140,8 @@ export class DroneSession {
   private keyframePulse?: VideoKeyframePulse;
   private keyframeGeneration?: number;
   private keyframeAttemptAtMs?: number;
+  private gimbalSequences: number[] = [];
+  private lastGimbalLogAtMs: number = 0;
 
   constructor(keyframeClock: VideoKeyframeClock = videoKeyframeClock()) {
     this.keyframeClock = keyframeClock;
@@ -471,7 +474,13 @@ export class DroneSession {
     const inner = this.nextInner();
     const outer = this.nextOuter();
     const frame = buildFlyTunnel(parameter, inner, outer);
-    return this.requestReliable(frame, inner, 3, 0x2a, 3, timeoutMs);
+    const generation = this.generation;
+    const session = this.session;
+    const reply = await this.requestReliable(frame, inner, 3, 0x2a, 3, timeoutMs);
+    if (generation !== this.generation || session !== this.session) {
+      throw new Error('飞行请求期间飞机会话已变化，旧回复已丢弃');
+    }
+    return reply;
   }
 
   async requestNative(receiver: number, commandSet: number, commandId: number, payload: Uint8Array,
@@ -484,6 +493,40 @@ export class DroneSession {
     const outer = this.nextOuter();
     return this.requestReliable(buildTunneledRequest(receiver, commandSet, commandId, payload, inner, outer),
       inner, commandSet, commandId, receiver, timeoutMs);
+  }
+
+  // The observed 04/0C stream uses flags=0, not the task request/DUML ACK path.
+  // Zero is a candidate stop. Only outer transport delivery is tracked here.
+  async sendGimbalSpeed(speedRaw: number): Promise<void> {
+    if (![0, 100, -100].includes(speedRaw) || this.phaseValue !== SessionPhase.READY ||
+      this.session === 0 || this.transport === undefined || this.routing === undefined) {
+      throw new Error('云台点动参数或会话无效');
+    }
+    if (speedRaw !== 0) {
+      const now = Date.now();
+      const telemetry = this.telemetry.snapshot(now);
+      const pose = telemetry.gimbal;
+      const controlAge = this.lastControlReceivedAt === undefined ? Infinity : now - this.lastControlReceivedAt;
+      const poseAge = pose === undefined ? Infinity : now - pose.observedAtMs;
+      if (!this.deviceVerified || this.lastError.length > 0 || !Number.isFinite(controlAge) ||
+        controlAge < 0 || controlAge > 1000 || pose === undefined || !Number.isInteger(pose.pitchRaw) ||
+        !Number.isSafeInteger(pose.observedAtMs) || pose.observedAtMs < 0 || poseAge < 0 || poseAge > 500 ||
+        telemetry.gimbalAgeMs === undefined || !Number.isFinite(telemetry.gimbalAgeMs) ||
+        telemetry.gimbalAgeMs < 0 || telemetry.gimbalAgeMs > 500) {
+        throw new Error('云台调节需要新鲜连接和姿态回传');
+      }
+    }
+    const frame = buildGimbalSpeedTunnel(speedRaw, this.nextInner(), this.nextOuter());
+    hilog.info(LOG_DOMAIN, LOG_TAG, 'gimbal speed raw=%{public}d generation=%{public}d session=%{public}d',
+      speedRaw, this.generation, this.session);
+    await this.sendReliable(frame, true);
+  }
+
+  gimbalPendingPackets(): number {
+    if (this.transport === undefined) { this.gimbalSequences = []; return 0; }
+    const cursor = Number.parseInt(this.transport.snapshot().peerAcknowledgement.slice(2), 16);
+    this.gimbalSequences = this.gimbalSequences.filter((sequence: number): boolean => !sequenceReached(cursor, sequence));
+    return this.gimbalSequences.length;
   }
 
   // Direct 02 -> E9 18/47 video control; it has no task tunnel or DUML ACK waiter.
@@ -645,7 +688,7 @@ export class DroneSession {
     }
   }
 
-  private async sendReliable(frame: Uint8Array): Promise<void> {
+  private async sendReliable(frame: Uint8Array, trackGimbal: boolean = false): Promise<void> {
     const transport = this.transport;
     if (transport === undefined) {
       throw new Error('Reliable transport is unavailable');
@@ -658,6 +701,7 @@ export class DroneSession {
       return usedCounter;
     });
     const wire = transport.encode(routed, Date.now());
+    if (trackGimbal) this.gimbalSequences.push(parseOuterPacket(wire).sequence);
     if (this.reliableSendHexLogged < 40) {
       this.reliableSendHexLogged++;
       hilog.info(LOG_DOMAIN, LOG_TAG, 'reliable send hex=%{public}s counter=%{public}d',
@@ -760,6 +804,11 @@ export class DroneSession {
       const message = messages[index];
       this.registration?.observe(message);
       const observation = this.telemetry.observeEvent(message, receivedAtMs);
+      if (observation.gimbal !== undefined && receivedAtMs - this.lastGimbalLogAtMs >= 250) {
+        this.lastGimbalLogAtMs = receivedAtMs;
+        hilog.info(LOG_DOMAIN, LOG_TAG, 'gimbal pose pitchRaw=%{public}d generation=%{public}d payload=%{public}s',
+          observation.gimbal.pitchRaw, this.generation, observation.gimbal.payloadHex);
+      }
       if (observation.task !== undefined || observation.taskException !== undefined ||
         observation.navigation !== undefined || observation.flight !== undefined) {
         const task = observation.task;
@@ -931,6 +980,7 @@ export class DroneSession {
   private async cleanup(): Promise<void> {
     // Invalidate pending callbacks before awaiting any asynchronous resource close.
     this.generation++;
+    this.gimbalSequences = []; this.lastGimbalLogAtMs = 0;
     this.cancelKeyframePulse();
     const generation = this.generation;
     const routing = this.routing;
