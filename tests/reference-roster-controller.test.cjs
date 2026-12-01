@@ -12,7 +12,7 @@ async function fixture(intent) {
   const logs = [];
   const flags = { selected: undefined };
   const boxes = [11, 13].map((id, index) => ({ id, left: .1 + index * .4, top: .1, width: .2, height: .7 }));
-  const state = () => ({ phase: 'ready', deviceVerified: true, downlinkAgeMs: 0, videoAgeMs: 0, telemetry: {
+  const state = () => ({ phase: 'ready', generation: 1, deviceVerified: true, downlinkAgeMs: 0, videoAgeMs: 0, telemetry: {
     flightAgeMs: 0, flight: { observedAtMs: Date.now(), airborne: true, motorsOn: true,
       modeRaw: flags.selected === undefined ? 6 : 26 },
     taskAgeMs: 0, task: { observedAtMs: Date.now(), phaseRaw: 0, modeRaw: 0, payloadHex: '0000000100' },
@@ -48,6 +48,9 @@ async function fixture(intent) {
     return { message: `已执行 ${action.action}` };
   };
   await c.flight.takeoff(true);
+  // Selection protocol tests begin after the current aircraft/flight completed composition.
+  c.compositionSelection = { sessionGeneration: session.snapshot().generation,
+    flightGeneration: c.flight.snapshot().generation, afterMs: 0, ready: true };
   return { c, seen, logs };
 }
 

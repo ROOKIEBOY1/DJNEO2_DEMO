@@ -21,7 +21,7 @@ async function fixture(options={}){
     trackingAt:Date.now(),selectedIdCandidate:flags.selected,tracking:flags.selected!==undefined,
     overlay:flags.selected===undefined?candidates():boxes.filter(box=>box.id===flags.selected),
     scanStateRaw:flags.scanState,scanObservedAt:Date.now()});
-  const state=()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+  const state=()=>({phase:'ready',generation:1,deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
     flightAgeMs:0,flight:{airborne:flags.airborne,motorsOn:flags.airborne,modeRaw:flags.mode,observedAtMs:Date.now()},
     taskAgeMs:0,task:{phaseRaw:flags.taskPhase,modeRaw:flags.taskMode,observedAtMs:Date.now(),
       payloadHex:flags.taskMode===9?'0500000900':flags.airborne?'0000000102':'0000000100'},
@@ -58,6 +58,12 @@ async function fixture(options={}){
       activeOrUnknown:()=>false,cancel(){}},
     video:{snapshot:()=>({state:'live'})},speech:{isListeningOnce:()=>false},voice:{cancelPending(){}},
     emit(){},log(message){record('log',{message});}});
+  const markComposition = () => { c.compositionSelection = { sessionGeneration: state().generation,
+    flightGeneration: c.flight.snapshot().generation, afterMs: Date.now(), ready: true }; };
+  c.waitForCompositionPeople = async () => {};
+  c.autoComposition = { snapshot: () => ({ active: false, taskMayBeActive: false }), compose: async (_token, _restore, check) => {
+    check(); markComposition(); return { ok: true, data: '半身自动构图已完成' };
+  } };
   c.captureVlmFrame=async()=>{
     options.beforeFrame?.(++frames,flags);
     const report=subject();
@@ -88,6 +94,7 @@ async function fixture(options={}){
   c.beginRecording=async()=>{record('record-start');flags.recording=true;return {ok:true,data:'recording'};};
   if(!options.grounded){
     assert.equal((await c.flight.takeoff(true)).ok,true);events.length=0;
+    markComposition();
     if(options.scanReady!==false)c.autoScanRequestedGeneration=c.flight.snapshot().generation;
   }
   function advance(now){

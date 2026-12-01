@@ -1,7 +1,11 @@
-export interface SubjectSelectionPort {
+interface SubjectSelectionContext {
   isCurrent: () => boolean;
+}
+
+export interface SubjectSelectionPort extends SubjectSelectionContext {
   waitForCandidates: () => Promise<void>;
-  select: (description: string) => Promise<number>;
+  select: (description: string) => Promise<number | undefined>;
+  manualSelectionPrompt?: string;
 }
 
 export interface SubjectSelectionSnapshot {
@@ -17,7 +21,7 @@ export class SubjectSelectionWorkflow {
   private message: string = '';
   private epoch: number = 0;
   private subjectId?: number;
-  private host?: SubjectSelectionPort;
+  private host?: SubjectSelectionContext;
   private expiresAt: number = 0;
   private changed: () => void;
   private now: () => number;
@@ -46,11 +50,12 @@ export class SubjectSelectionWorkflow {
       await host.waitForCandidates(); this.check(epoch, host);
       this.update('selecting', '正在根据你的描述选择主体…');
       const subjectId = await host.select(description); this.check(epoch, host);
-      if (!Number.isInteger(subjectId) || subjectId < 0 || subjectId > 255) {
+      const manualPrompt = subjectId === undefined ? host.manualSelectionPrompt : undefined;
+      if (manualPrompt === undefined && (subjectId === undefined || !Number.isInteger(subjectId) || subjectId < 0 || subjectId > 255)) {
         throw new Error('没有找到明确的主体，请重新描述');
       }
       this.subjectId = subjectId; this.expiresAt = this.now() + 30000;
-      this.update('confirm', '请确认画面中框选的主体');
+      this.update('confirm', manualPrompt ?? '请确认画面中框选的主体');
     } catch (error) {
       if (epoch === this.epoch) {
         this.subjectId = undefined; this.host = undefined;
@@ -58,6 +63,19 @@ export class SubjectSelectionWorkflow {
       }
       throw error instanceof Error ? error : new Error('主体选择失败');
     }
+  }
+
+  startProposal(host: SubjectSelectionContext, subjectId?: number): void {
+    if (this.snapshot().active) throw new Error('已有主体选择流程进行中，请先取消');
+    if (subjectId !== undefined && (!Number.isInteger(subjectId) || subjectId < 0 || subjectId > 255)) {
+      throw new Error('主体编号无效');
+    }
+    this.check(this.epoch, host);
+    this.epoch++;
+    this.host = host;
+    this.subjectId = subjectId;
+    this.expiresAt = this.now() + 30000;
+    this.update('confirm', '请确认画面中框选的主体');
   }
 
   reselect(subjectId: number): void {
@@ -107,7 +125,7 @@ export class SubjectSelectionWorkflow {
     return true;
   }
 
-  private check(epoch: number, host: SubjectSelectionPort): void {
+  private check(epoch: number, host: SubjectSelectionContext): void {
     if (epoch !== this.epoch || !host.isCurrent()) throw new Error('主体选择流程已取消或飞机状态已变化');
   }
 

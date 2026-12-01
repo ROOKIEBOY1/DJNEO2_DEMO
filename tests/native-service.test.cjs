@@ -120,6 +120,123 @@ test('airborne dolly requires the prepared task and reselects mode before starti
   assert.equal(calls[baseline].i, 0xf9);
   assert.equal(calls.at(-1).p, '010d00');
 });
+
+function hoverDollyRig() {
+  const f = rig();
+  f.flight.snapshot = () => ({ takeoffSent: true, takeoffAcknowledged: true });
+  Object.assign(f.state.flight, { modeRaw: 6, airborne: true, motorsOn: true });
+  f.state.task.modeRaw = 0;
+  return f;
+}
+
+test('only the current event reservation may launch a prepared dolly and releasing it after dispatch leaves the start intact', async () => {
+  const { service, state, calls, session } = hoverDollyRig();
+  const owner = new CancellationToken(7);
+  assert.equal((await service.prepareHover('dolly', config, undefined, owner)).ok, true);
+  state.flight.modeRaw = 26;
+  state.subject = tracked(17);
+  const before = calls.length;
+  assert.equal((await service.start(true, undefined, 17)).ok, false);
+  assert.equal((await service.start(true, undefined, 17, new CancellationToken(7))).ok, false);
+  assert.equal(calls.length, before);
+  let reachedStart;
+  const dispatched = new Promise(resolve => { reachedStart = resolve; });
+  let allowReply;
+  const ack = new Promise(resolve => { allowReply = resolve; });
+  const send = session.requestNative;
+  session.requestNative = async (...args) => {
+    const reply = await send(...args);
+    if (args[1] === 0x23 && args[2] === 0x13) {
+      reachedStart(args[5]);
+      await ack;
+    }
+    return reply;
+  };
+  const starting = service.start(true, undefined, 17, owner);
+  const startToken = await dispatched;
+  owner.cancel();
+  service.discardPreparation(owner);
+  assert.equal(startToken.isCancelled(), false);
+  allowReply();
+  assert.equal((await starting).ok, true);
+  assert.equal(calls.filter(call => call.i === 0x13).length, 1);
+  assert.equal((await service.start(true, undefined, 17, owner)).ok, false);
+});
+
+test('discard during prepare takes effect before the first native response and cannot restore prepared state', async () => {
+  const { service, session, calls } = hoverDollyRig();
+  const owner = new CancellationToken(1);
+  let reachedRequest, allowReply;
+  const entered = new Promise(resolve => { reachedRequest = resolve; });
+  const ack = new Promise(resolve => { allowReply = resolve; });
+  const send = session.requestNative;
+  session.requestNative = async (...args) => {
+    const reply = await send(...args);
+    reachedRequest(args[5]);
+    await ack;
+    return reply;
+  };
+  const preparing = service.prepareHover('dolly', config, undefined, owner);
+  const activeToken = await entered;
+  service.discardPreparation(new CancellationToken(1));
+  assert.equal(activeToken.isCancelled(), false);
+  service.discardPreparation(owner);
+  assert.equal(activeToken.isCancelled(), true);
+  allowReply();
+  assert.equal((await preparing).ok, false);
+  assert.equal(service.snapshot().prepared, false);
+  assert.equal(calls.length, 1);
+});
+
+test('an obsolete event reservation cannot clean up or start its replacement, including an ordinary preparation', async () => {
+  const { service, calls } = hoverDollyRig();
+  const first = new CancellationToken(4), second = new CancellationToken(4);
+  assert.equal((await service.prepareHover('dolly', config, undefined, first)).ok, true);
+  assert.equal((await service.prepareHover('dolly', { ...config, zoom: 3 }, undefined, second)).ok, true);
+  let before = calls.length;
+  service.discardPreparation(first);
+  assert.equal((await service.start(true, undefined, 17, first)).ok, false);
+  assert.equal(service.snapshot().prepared, true);
+  assert.equal(service.snapshot().config.zoom, 3);
+  assert.equal(calls.length, before);
+  assert.equal((await service.prepareHover('dolly', config)).ok, true);
+  before = calls.length;
+  service.discardPreparation(second);
+  assert.equal((await service.start(true, undefined, 17, second)).ok, false);
+  assert.equal(service.snapshot().prepared, true);
+  assert.equal(calls.length, before);
+});
+
+test('cancelled event reservations cannot prepare or start and cancellation during mode settling stops startup', async () => {
+  const { service, state, calls, session } = hoverDollyRig();
+  const owner = new CancellationToken(9);
+  const expired = new CancellationToken(9);
+  expired.cancel();
+  assert.equal((await service.prepareHover('dolly', config, undefined, expired)).ok, false);
+  assert.deepEqual(calls, []);
+  assert.equal((await service.prepareHover('dolly', config, undefined, owner)).ok, true);
+  owner.cancel();
+  state.flight.modeRaw = 26;
+  state.subject = tracked(17);
+  const before = calls.length;
+  assert.equal(service.snapshot().prepared, false);
+  assert.equal((await service.start(true, undefined, 17, owner)).ok, false);
+  assert.equal(calls.length, before);
+  const next = new CancellationToken(9);
+  state.flight.modeRaw = 6;
+  state.subject = undefined;
+  assert.equal((await service.prepareHover('dolly', config, undefined, next)).ok, true);
+  state.flight.modeRaw = 26;
+  state.subject = tracked(17);
+  const send = session.requestNative;
+  session.requestNative = async (...args) => {
+    const reply = await send(...args);
+    next.cancel();
+    return reply;
+  };
+  assert.equal((await service.start(true, undefined, 17, next)).ok, false);
+  assert.equal(calls.some(call => call.i === 0x13), false);
+});
 test('airborne or stale task does not prepare follow/dolly',async()=>{
   for(const kind of ['follow','dolly']){ const {service,state,calls}=rig();state.flight.airborne=true;
     assert.equal((await service.prepare(kind,config)).ok,false);assert.equal(calls.length,0);

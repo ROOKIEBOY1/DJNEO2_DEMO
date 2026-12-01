@@ -65,14 +65,16 @@ export function canApplyVlmSelection(frame: VlmFrame, id: number, sessionId: num
 }
 
 export function closestFrameSubjects(capturedAtMs: number, before?: SubjectSnapshot,
-  after?: SubjectSnapshot): SubjectSnapshot | undefined {
+  after?: SubjectSnapshot, trackingId?: number): SubjectSnapshot | undefined {
   let selected: SubjectSnapshot | undefined;
   let smallest = 200;
   const reports: (SubjectSnapshot | undefined)[] = [before, after];
   for (let index = 0; index < reports.length; index++) {
     const report = reports[index];
-    if (report === undefined || report.detectionAt === undefined) continue;
-    const distance = Math.abs(report.detectionAt - capturedAtMs);
+    if (report === undefined || (trackingId !== undefined && trackedSubjectId(report) !== trackingId)) continue;
+    const observedAt = trackingId === undefined ? report.detectionAt : report.trackingAt;
+    if (observedAt === undefined) continue;
+    const distance = Math.abs(observedAt - capturedAtMs);
     if (distance <= smallest) { smallest = distance; selected = report; }
   }
   return selected;

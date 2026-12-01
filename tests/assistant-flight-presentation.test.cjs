@@ -1,6 +1,6 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {flightPlanPresentation,taskProgressPresentation,videoResultReady,videoResultPresentation,flightResultMetrics,subjectConfirmationLabel}=
+const {flightPlanPresentation,taskProgressPresentation,videoResultReady,videoTransferActive,videoResultPresentation,flightResultMetrics,subjectConfirmationLabel}=
   require('../entry/src/main/ets/core/domain/AssistantFlightPresentation.ets');
 
 function state(overrides={}) {
@@ -8,6 +8,20 @@ function state(overrides={}) {
     nativeConfig:{framing:'全身',zoom:2,retreat:false},session:{telemetry:{}},agentMediaKind:'',agentMediaUri:'',
     agentMediaUris:[],agentVideoResultReady:false,videoCapturePending:false,agentFeedback:'',agentConfirmation:'',busy:false,...overrides};
 }
+
+test('subject composition hides cached flight, transfer and previous result presentations',()=>{
+  for(const active of [true,false]){
+    const composing=state({subjectTask:{stage:'composing',active,plan:{action:'dolly_zoom'}},
+      nativeTask:{kind:'dolly',activeOrUnknown:true,executionObserved:true},
+      session:{telemetry:{cameraAgeMs:0,camera:{recordingCandidate:true}}},
+      videoCapturePending:true,agentFeedback:'正在从飞机取回第1/2段录像',
+      agentVideoResultReady:true,agentMediaKind:'video',agentMediaUri:'old',agentMediaUris:['old']});
+    assert.equal(taskProgressPresentation(composing).visible,false);
+    assert.equal(videoTransferActive(composing),false);
+    assert.equal(videoResultReady(composing),false);
+    assert.equal(videoResultReady({...composing,videoCapturePending:false}),false);
+  }
+});
 
 test('flight plan uses the confirmed subject parameters without inventing takeoff, height or return-to-home',()=>{
   const result=flightPlanPresentation(state({groundDolly:{stage:'plan',active:true,
@@ -188,7 +202,7 @@ test('completed local video survives later stale telemetry while new capture and
     {agentMediaKind:'photo'},{agentMediaUri:''},{agentMediaUris:[]},{agentMediaUri:'file:old'},
     {agentConfirmation:'请确认其他动作'}])
     assert.equal(videoResultReady({...result,...patch}),false,JSON.stringify(patch));
-  for(const stage of ['taking_off','scanning','selecting','confirm','plan','starting'])
+  for(const stage of ['taking_off','scanning','selecting','confirm','plan','waiting_event','starting'])
     assert.equal(videoResultReady({...result,groundDolly:{stage,active:false}}),false,stage);
   assert.equal(videoResultReady({...result,groundDolly:{stage:'shooting',active:false}}),true);
   for(const patch of [{busy:true},{nativeTask:{activeOrUnknown:true}},
@@ -261,4 +275,27 @@ test('subject recording uses a recording confirmation and never presents movemen
   assert.match(videoResultPresentation(result).title,/录像结果/);
   assert.doesNotMatch(videoResultPresentation(result).title,/飞行/);
   assert.deepEqual(flightResultMetrics(result),[]);
+});
+
+test('event waiting never presents actual flight or recording progress from retained native state',()=>{
+  for(const videoCapturePending of [false,true]){
+    const waiting=state({subjectTask:{stage:'waiting_event',active:true,
+      plan:{action:'dolly_zoom',recipe:'dolly_circle',subjectId:7}},videoCapturePending,
+      nativeTask:{kind:'dolly',activeOrUnknown:true,executionObserved:true,startedAtMs:100},
+      session:{telemetry:{cameraAgeMs:0,camera:{observedAtMs:101,recordingCandidate:true}}}});
+    const progress=taskProgressPresentation(waiting);
+    assert.equal(progress.visible,false);assert.deepEqual(progress.lines,[]);
+    assert.equal(progress.title,'等待画面事件');
+  }
+});
+
+test('event waiting blocks generic transfer inference while retaining explicit transfer evidence',()=>{
+  const waiting=state({subjectTask:{stage:'waiting_event',active:true,
+    plan:{action:'dolly_zoom',recipe:'dolly_circle',subjectId:7}},videoCapturePending:true,
+    session:{telemetry:{cameraAgeMs:0,camera:{recordingCandidate:false}}}});
+  assert.equal(videoTransferActive(waiting),false,'a pending flag alone cannot turn event waiting into post-shot transfer');
+  for(const agentFeedback of ['正在从飞机取回第1/2段录像','自动取回未完成：连接中断']){
+    assert.equal(videoTransferActive({...waiting,agentFeedback}),true);
+    assert.equal(taskProgressPresentation({...waiting,agentFeedback}).visible,false);
+  }
 });

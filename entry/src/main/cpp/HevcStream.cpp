@@ -6,11 +6,13 @@
 #include <tuple>
 namespace neo {
 namespace {
+constexpr int kReorderWaitMs = 120;
 struct Bits {
   Bytes data;
   size_t pos = 0;
-  explicit Bits(const Bytes &b, size_t start = 2) {
-    for (size_t i = start; i < b.size(); ++i) {
+  explicit Bits(const Bytes &b, size_t start = 2, size_t end = SIZE_MAX) {
+    end = std::min(end, b.size());
+    for (size_t i = start; i < end; ++i) {
       if (i >= start + 2 && b[i] == 3 && b[i - 1] == 0 && b[i - 2] == 0 &&
           i + 1 < b.size() && b[i + 1] <= 3)
         continue;
@@ -343,7 +345,6 @@ struct HevcStream::Impl {
       for (auto &n : ns) {
         layer(n.nal);
         int k = kind(n.nal);
-        Bits b(n.nal);
         if (k == 33) {
           unsigned id;
           auto s = sps(n.nal, id);
@@ -351,6 +352,7 @@ struct HevcStream::Impl {
           width = s.width;
           height = s.height;
         } else if (k == 34) {
+          Bits b(n.nal);
           auto id = b.ue(), sid = b.ue();
           bool dep = b.read(), out = b.read();
           auto extra = b.read(3);
@@ -358,6 +360,9 @@ struct HevcStream::Impl {
             throw std::runtime_error("pps");
           ppss[id] = {sid, out, unsigned(extra), !dep};
         } else if (k <= 31) {
+          // Only the slice header up through POC is read. Avoid unescaping
+          // hundreds of KB of image data to inspect those few bits.
+          Bits b(n.nal, 2, 64);
           if (pic != -1 || !(k == 1 || k == 19 || k == 20) || !b.read())
             throw std::runtime_error("slice");
           if (k == 19 || k == 20)
@@ -408,7 +413,7 @@ struct HevcStream::Impl {
     }
     std::vector<AccessUnit> o;
     if ((poc - expected + mod) % mod >= mod / 2 && !pending.empty() &&
-        (pending.size() + 1 >= 3 || now - pending.front().at >= 120))
+        (pending.size() + 1 >= 3 || now - pending.front().at >= kReorderWaitMs))
       while (!pending.empty())
         emit(nearest(mod), mod, o);
     if ((poc - expected + mod) % mod >= mod / 2) {
@@ -426,7 +431,6 @@ struct HevcStream::Impl {
     if (dup == pending.end())
       pending.push_back({poc, mod, now, std::move(au)});
     else {
-      dup->at = now;
       dup->au = std::move(au);
     }
     release(now, true, o);
@@ -442,7 +446,7 @@ struct HevcStream::Impl {
                              [this](auto &p) { return p.poc == expected; });
       size_t i;
       if (it == pending.end()) {
-        if ((!capacity || pending.size() < 3) && now - pending.front().at < 120)
+        if ((!capacity || pending.size() < 3) && now - pending.front().at < kReorderWaitMs)
           break;
         i = nearest(mod);
       } else
@@ -453,12 +457,18 @@ struct HevcStream::Impl {
     }
   }
 };
-HevcStream::HevcStream() : impl_(new Impl) {}
+HevcStream::HevcStream(ParameterMode mode) : parameterMode_(mode), impl_(new Impl) {}
 HevcStream::~HevcStream() = default;
 std::vector<AccessUnit> HevcStream::Drain(int64_t now) {
   std::vector<AccessUnit> output;
   impl_->release(now, false, output);
   return output;
+}
+int HevcStream::PendingDelayMs(int64_t now) const {
+  if (impl_->pending.empty())
+    return -1;
+  const auto age = std::clamp<int64_t>(now - impl_->pending.front().at, 0, kReorderWaitMs);
+  return kReorderWaitMs - static_cast<int>(age);
 }
 void HevcStream::Reset() { impl_.reset(new Impl); }
 int HevcStream::Width() const { return impl_->width; }
@@ -483,7 +493,10 @@ std::vector<AccessUnit> HevcStream::Feed(const Bytes &payload, int64_t now) {
         auto key = std::make_pair(k, sig.first);
         auto it = s.signatures.find(key);
         if (it != s.signatures.end() && it->second == sig.second) {
-          ++s.suppressed;
+          if (parameterMode_ == ParameterMode::PreserveInput)
+            kept.push_back(std::move(n));
+          else
+            ++s.suppressed;
           continue;
         }
         s.signatures[key] = sig.second;
@@ -545,6 +558,7 @@ std::vector<AccessUnit> HevcStream::Feed(const Bytes &payload, int64_t now) {
       current = {};
       vcl = false;
     }
+    current.delimiterOnly = k == 35 && (current.bytes.empty() || current.delimiterOnly);
     current.bytes.insert(current.bytes.end(), n.raw.begin(), n.raw.end());
     if (k >= 0 && k <= 31) {
       vcl = true;
@@ -562,8 +576,16 @@ std::vector<AccessUnit> HevcStream::Feed(const Bytes &payload, int64_t now) {
   std::vector<AccessUnit> result;
   for (auto &a : aus) {
     auto out = s.order(std::move(a), now);
-    for (auto &b : out)
-      result.push_back(std::move(b));
+    for (auto &b : out) {
+      // The aircraft commonly ends a payload with an AUD. Coalesce only
+      // after ordering, preserving every byte at its original output position.
+      if (parameterMode_ == ParameterMode::PreserveInput && b.delimiterOnly && !result.empty()) {
+        auto &previous = result.back().bytes;
+        previous.insert(previous.end(), b.bytes.begin(), b.bytes.end());
+      } else {
+        result.push_back(std::move(b));
+      }
+    }
   }
   return result;
 }

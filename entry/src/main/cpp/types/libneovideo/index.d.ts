@@ -32,6 +32,15 @@ export const start: (surfaceId: string) => void;
 export const switchSurface: (surfaceId: string) => boolean;
 export const stop: () => void;
 export const submit: (bytes: ArrayBuffer) => void;
+export interface VideoFrameOrderResult {
+  frames: ArrayBuffer[];
+  delayMs: number;
+}
+export interface VideoFrameOrder {
+  push(frame: Uint8Array): VideoFrameOrderResult;
+  drain(): VideoFrameOrderResult;
+}
+export const createVideoFrameOrder: () => VideoFrameOrder;
 export const snapshot: () => VideoPreviewStats;
 export interface DecodedFrame {
   rgba: ArrayBuffer;

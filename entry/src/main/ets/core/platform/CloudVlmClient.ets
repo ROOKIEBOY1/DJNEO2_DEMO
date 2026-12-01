@@ -3,14 +3,20 @@ import { connection } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { AgentContext, AgentObservation, AgentResponse, agentObservationTimeoutMs } from '../domain/AgentAction';
-import { makeDeepSeekBody, parseDeepSeekResponse, SubjectSelectionProtocolError } from '../domain/DeepSeekPayload';
+import { AgentContext, AgentObservation, AgentResponse, agentObservationTimeoutMs, InvalidAgentFieldsError } from '../domain/AgentAction';
+import { makeDeepSeekBody, parseDeepSeekResponse, SubjectSelectionProtocolError,
+  VisualCaptureIntentProtocolError } from '../domain/DeepSeekPayload';
 import { referenceLabelFor } from '../domain/SelfReference';
 import { knownLabelList } from '../domain/ReferenceCircle';
 import { CloudVlmKeyStore } from './CloudVlmKeyStore';
 import { SelfReferencePhotoProvider } from './SelfReferencePhotoStore';
 
 const ENDPOINT: string = 'https://api.deepseek.com/chat/completions';
+
+function pointingLogFields(fields: string[]): string {
+  return fields.slice(0, 10).map((field: string): string =>
+    /^[A-Za-z_][A-Za-z0-9_-]{0,39}$/.test(field) ? field : '<无效字段名>').join(',');
+}
 
 export class CloudVlmClient {
   private readonly keys: CloudVlmKeyStore;
@@ -46,7 +52,8 @@ export class CloudVlmClient {
       if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
       if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
       let referenceJpeg: string | undefined;
-      const referenceLabel = referenceLabelFor(observation, description);
+      const textOnlyEvent = observation.purpose === 'visual_capture_intent';
+      const referenceLabel = textOnlyEvent ? undefined : referenceLabelFor(observation, description);
       if (referenceLabel !== undefined) {
         if (this.referencePhotos === undefined) throw new Error(`“${referenceLabel}”的参考照片不可用，请检查本机参考照片`);
         try { referenceJpeg = await this.referencePhotos.read(referenceLabel); }
@@ -67,13 +74,14 @@ export class CloudVlmClient {
         this.close(); this.session = rcp.createSession(); this.networkId = netId;
       }
       const session = this.session;
-      const frame = observation.frame;
+      const frame = textOnlyEvent ? undefined : observation.frame;
       const jpeg = frame === undefined ? undefined :
         `data:image/jpeg;base64,${new util.Base64Helper().encodeToStringSync(new Uint8Array(frame.jpeg))}`;
+      let eventRepair: VisualCaptureIntentProtocolError | undefined;
       for (let attempt = 1; attempt <= 2; attempt++) {
         if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
         if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
-        const body = makeDeepSeekBody(observation, description, jpeg, referenceJpeg, attempt === 2);
+        const body = makeDeepSeekBody(observation, description, jpeg, referenceJpeg, attempt === 2, eventRepair);
         if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error('云端请求已过期，请重新说');
@@ -123,10 +131,22 @@ export class CloudVlmClient {
           if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
           let result: AgentResponse;
           try {
-            result = parseDeepSeekResponse(text, observation, Date.now());
+            result = parseDeepSeekResponse(text, observation, Date.now(), (action: string, fields: string[]): void => {
+              hilog.warn(0, 'NeoVlm', '指向意图兼容 action=%{public}s 已移除字段=%{public}s', action, pointingLogFields(fields));
+            });
           } catch (error) {
             if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
             if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
+            if (error instanceof VisualCaptureIntentProtocolError) {
+              hilog.warn(0, 'NeoVlm',
+                '事件意图回包未通过校验 attempt=%{public}d reason=%{public}s action=%{public}s 字段=%{public}s',
+                attempt, error.issue, error.action, pointingLogFields(error.fields));
+              if (attempt === 1) {
+                eventRepair = error;
+                continue;
+              }
+              throw error as Error;
+            }
             if (observation.purpose === 'subject_selection' && error instanceof SubjectSelectionProtocolError) {
               hilog.warn(0, 'NeoVlm', '云端响应拒绝 phase=%{public}s action=%{public}s attempt=%{public}d reason=%{public}s',
                 'subject_selection', error.action, attempt, 'selection_protocol');
@@ -136,13 +156,21 @@ export class CloudVlmClient {
               // A rejected intent reply (for example an unknown roster label) must leave a
               // trace; otherwise the only evidence is the user-facing error message.
               const reason: string = error instanceof Error ? error.message : 'unknown';
-              hilog.warn(0, 'NeoVlm', '意图响应被拒 phase=%{public}s 原因=%{public}s',
-                observation.purpose ?? '普通动作', reason);
+              if (error instanceof InvalidAgentFieldsError) {
+                hilog.warn(0, 'NeoVlm', '意图响应被拒 phase=%{public}s action=%{public}s 字段=%{public}s 原因=%{public}s',
+                  observation.purpose ?? '普通动作', error.action, pointingLogFields(error.fields), reason);
+              } else {
+                hilog.warn(0, 'NeoVlm', '意图响应被拒 phase=%{public}s 原因=%{public}s',
+                  observation.purpose ?? '普通动作', reason);
+              }
             }
             throw error as Error;
           }
           if (!isCurrent()) throw new Error('云端请求已取消或飞机会话发生变化');
           if (deadline <= Date.now()) throw new Error('云端请求已过期，请重新说');
+          if (eventRepair !== undefined) {
+            hilog.info(0, 'NeoVlm', '事件意图回包纠正成功 action=%{public}s', result.command?.action ?? '无');
+          }
           hilog.info(0, 'NeoVlm', '手机直连返回 action=%{public}s 称呼=%{public}s 耗时=%{public}dms',
             result.command?.action ?? '无', result.command?.referenceLabel ?? '无', Date.now() - started);
           return result;

@@ -1,5 +1,6 @@
 #include "FrameQueue.h"
 #include "HevcStream.h"
+#include "VideoFrameOrderBinding.h"
 #include "VideoRecovery.h"
 #include "VideoParameterCache.h"
 #include "MovieExport.h"
@@ -685,6 +686,7 @@ napi_value Snapshot(napi_env env, napi_callback_info) {
 napi_value Init(napi_env env, napi_value exports) {
     napi_add_env_cleanup_hook(env, [](void *) { preview.Stop(); }, nullptr);
     napi_property_descriptor props[] = {
+        {"createVideoFrameOrder", nullptr, CreateVideoFrameOrder, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"switchSurface", nullptr, SwitchSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},

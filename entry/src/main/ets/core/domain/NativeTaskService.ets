@@ -20,6 +20,22 @@ export interface NativeTaskSnapshot {
   stopReport?: NativeTaskStopReport;
   stopNotice?: TaskStopNotice;
 }
+
+class NativeTaskToken extends CancellationToken {
+  reservation?: CancellationToken;
+  constructor(generation: number, reservation?: CancellationToken) {
+    super(generation);
+    this.reservation = reservation;
+  }
+  isCancelled(): boolean {
+    return super.isCancelled() || this.reservation?.isCancelled() === true;
+  }
+  cancel(): void {
+    super.cancel();
+    this.reservation = undefined;
+  }
+}
+
 export class NativeTaskService {
   private readonly session: DroneSession;
   private readonly flight: FlightCommandService;
@@ -32,7 +48,7 @@ export class NativeTaskService {
   private startReply: string = '';
   private stopReply: string = '';
   private used: NativeTaskKind[] = [];
-  private token?: CancellationToken;
+  private token?: NativeTaskToken;
   private generation: number = 0;
   private preparingHover: boolean = false;
   private lastProgress: string = '';
@@ -180,6 +196,12 @@ export class NativeTaskService {
       this.stopNoticeSuppressed = true; this.stopNotification.cancel();
     }
   }
+  discardPreparation(reservation: CancellationToken): void {
+    const token = this.token;
+    if (token === undefined || token.reservation !== reservation) return;
+    token.cancel();
+    this.prepared = false;
+  }
   activeOrUnknown(): boolean {
     if (this.startedAt === undefined) return false;
     const telemetry = this.session.snapshot().telemetry; const task = telemetry.task;
@@ -196,7 +218,8 @@ export class NativeTaskService {
     if (!this.stopNoticeSuppressed) this.stopNotification.capture(stopReport, this.kind, context);
     this.cancelNoticeForOperatorMovement();
     const stopNotice = this.stopNotification.snapshot(telemetry, context);
-    return { kind: this.kind, prepared: this.prepared, busy: this.busy, startedAtMs: this.startedAt, executionSeen: this.executionSeen,
+    return { kind: this.kind, prepared: this.prepared && this.token?.isCancelled() !== true, busy: this.busy,
+      startedAtMs: this.startedAt, executionSeen: this.executionSeen,
       recordingSeen: this.recordingSeen,
       executionObserved: task !== undefined && telemetry.taskAgeMs !== undefined && telemetry.taskAgeMs <= 1000 &&
         this.startedAt !== undefined && task.observedAtMs >= this.startedAt && task.payloadHex === execution,
@@ -207,14 +230,17 @@ export class NativeTaskService {
       stopNotice: stopNotice,
       startReply: this.startReply, stopReply: this.stopReply };
   }
-  async prepareHover(kind: NativeTaskKind, config: NativeTaskConfig, external?: CancellationToken): Promise<OperationResult<boolean>> {
-    return this.prepare(kind, config, external, true);
+  async prepareHover(kind: NativeTaskKind, config: NativeTaskConfig, external?: CancellationToken,
+    reservation?: CancellationToken): Promise<OperationResult<boolean>> {
+    return this.prepare(kind, config, external, true, reservation);
   }
   async prepare(kind: NativeTaskKind, config: NativeTaskConfig, external?: CancellationToken,
-    fromHover: boolean = false): Promise<OperationResult<boolean>> {
+    fromHover: boolean = false, reservation?: CancellationToken): Promise<OperationResult<boolean>> {
+    if (reservation?.isCancelled()) return failure(ErrorLayer.TASK, 'NATIVE_CANCELLED', '本轮运镜准备已取消');
     if (this.busy || this.activeOrUnknown()) return failure(ErrorLayer.TASK, 'NATIVE_BUSY', '上一原生任务尚未确认结束');
     if (kind === 'follow' && this.used.includes(kind)) return failure(ErrorLayer.TASK, 'NATIVE_CYCLE_USED', '本连接已启动过跟随任务，落地后重新连接');
-    const token = new CancellationToken(this.generation); this.token = token; this.prepared = false; this.busy = true;
+    const token = new NativeTaskToken(this.generation, reservation);
+    this.token = token; this.prepared = false; this.busy = true;
     this.kind = kind;
     this.preparingHover = fromHover;
     this.config = { radiusMeters: config.radiusMeters, framing: config.framing, zoom: config.zoom, retreat: config.retreat };
@@ -242,7 +268,11 @@ export class NativeTaskService {
     } catch (error) { return failure(ErrorLayer.TASK, 'NATIVE_PREPARE_FAILED', message(error)); }
     finally { this.preparingHover = false; this.busy = false; }
   }
-  async start(confirmed: boolean, external?: CancellationToken, selectedTarget?: number): Promise<OperationResult<string>> {
+  async start(confirmed: boolean, external?: CancellationToken, selectedTarget?: number,
+    reservation?: CancellationToken): Promise<OperationResult<string>> {
+    if (this.token?.reservation !== reservation || reservation?.isCancelled()) {
+      return failure(ErrorLayer.TASK, 'NATIVE_RESERVATION_CHANGED', '运镜准备已失效或属于其他拍摄请求');
+    }
     if (!confirmed || !this.prepared || this.busy || this.activeOrUnknown()) return failure(ErrorLayer.TASK, 'NATIVE_NOT_PREPARED', '需要准备任务并独立确认启动');
     const token = this.token;
     if (token === undefined) return failure(ErrorLayer.TASK, 'NATIVE_CANCELLED', '任务已取消');
@@ -271,6 +301,8 @@ export class NativeTaskService {
       // the reporting channel. An ACK or the current clock is not target evidence.
       this.initialTargetTrackingAtMs = selectedTarget === undefined ? undefined :
         this.session.snapshot().telemetry.subject?.trackingAt;
+      // Ownership of the preparation ends when dispatch begins, even if its reply is delayed.
+      token.reservation = undefined;
       this.prepared = false; this.startedAt = Date.now(); this.used.push(this.kind);
       this.stopContextStartedAt = undefined; this.ensureStopContext();
       this.lastProgress = ''; this.executionSeen = false; this.recordingSeen = false;

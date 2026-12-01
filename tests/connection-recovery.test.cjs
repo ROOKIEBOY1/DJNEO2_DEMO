@@ -14,6 +14,8 @@ function fixture() {
   c.session = { snapshot: () => ({ phase, telemetry, transport: {} }), sessionId: () => sessionId,
     isStartupReady: () => healthy,
     disconnect: async () => { events.push('disconnect'); phase = 'disconnected'; sessionId++; return { ok: true }; } };
+  c.videoSessionId = '7';
+  c.vlxFlow = { stop: () => events.push('flow:stop'), resetVideo: () => events.push('flow:reset') };
   c.video = { snapshot: () => ({ state: 'live', stats }), setSession: id => events.push(`video:${id}`) };
   c.flight = { snapshot: () => ({ movementActive: false }) };
   c.camera = { snapshot: () => ({ operationActive: false, recordingRequested: false }) };
@@ -31,6 +33,8 @@ test('connection recovery replaces a ready session with stalled preview once wit
   const { c, events, stats } = fixture(); stats.waitingForKey = true;
   await c.ensureReadyConnection();
   assert.deepEqual(events.filter(x => ['disconnect', 'connect', 'initialize'].includes(x)), ['disconnect', 'connect', 'initialize']);
+  assert.deepEqual(events.filter(x => x.startsWith('flow:')), ['flow:stop', 'flow:reset']);
+  assert.ok(events.indexOf('flow:stop') < events.indexOf('disconnect'));
   assert.ok(events.indexOf('video:') < events.indexOf('connect'));
 });
 test('connection recovery replaces a session after failed parameter preparation even if telemetry is fresh', async () => {

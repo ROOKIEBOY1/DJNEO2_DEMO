@@ -1,5 +1,6 @@
 import { toHex } from '../protocol/Bytes';
 import { decodeDumlFrame, DumlFrame } from '../protocol/DumlCodec';
+import { isSelfieShotStatusFrame } from '../protocol/SelfieShotCodec';
 import { SubjectObservation, SubjectSnapshot } from './SubjectObservation';
 
 export interface FlightTelemetry {
@@ -32,6 +33,14 @@ export interface TaskTelemetry {
   payloadHex: string;
 }
 
+export interface SelfieShotTelemetry {
+  observedAtMs: number;
+  stateRaw: number;
+  countdown: boolean;
+  payloadHex: string;
+  sequence: number;
+}
+
 export interface CameraTelemetry {
   observedAtMs: number;
   modeRaw: number;
@@ -56,6 +65,7 @@ export interface TaskExceptionTelemetry {
 
 export interface TelemetryObservation {
   task?: TaskTelemetry;
+  selfieShot?: SelfieShotTelemetry;
   taskException?: TaskExceptionTelemetry;
   camera?: CameraTelemetry;
   navigation?: NavigationTelemetry;
@@ -69,6 +79,8 @@ export interface TelemetrySnapshot {
   flightAgeMs?: number;
   task?: TaskTelemetry;
   taskAgeMs?: number;
+  selfieShot?: SelfieShotTelemetry;
+  selfieShotAgeMs?: number;
   camera?: CameraTelemetry;
   cameraAgeMs?: number;
   taskException?: TaskExceptionTelemetry;
@@ -84,6 +96,7 @@ export class TelemetryStore {
   clearSubject(): void { this.subject = new SubjectObservation(); }
   private flight?: FlightTelemetry;
   private task?: TaskTelemetry;
+  private selfieShot?: SelfieShotTelemetry;
   private camera?: CameraTelemetry;
   private taskException?: TaskExceptionTelemetry;
   private navigation?: NavigationTelemetry;
@@ -139,6 +152,12 @@ export class TelemetryStore {
       };
       observed.task = this.task;
     }
+    if (isSelfieShotStatusFrame(frame)) {
+      // The countdown flag may remain set in the paused state. Preserve both fields.
+      this.selfieShot = { observedAtMs: observedAtMs, stateRaw: frame.payload[1], countdown: frame.payload[3] === 1,
+        payloadHex: toHex(frame.payload), sequence: frame.sequence };
+      observed.selfieShot = this.selfieShot;
+    }
     // Observed Neo 2 QuickShot exception layout. Keep unknown codes raw; byte 8
     // of 0A/5A is a different, packed navigation status and is not a reason.
     if (frame.sender === 0x92 && frame.receiver === 2 && frame.flags === 0 &&
@@ -185,6 +204,10 @@ export class TelemetryStore {
     if (this.task !== undefined) {
       result.task = this.task;
       result.taskAgeMs = Math.max(0, nowMs - this.task.observedAtMs);
+    }
+    if (this.selfieShot !== undefined) {
+      result.selfieShot = this.selfieShot;
+      result.selfieShotAgeMs = Math.max(0, nowMs - this.selfieShot.observedAtMs);
     }
     if (this.camera !== undefined) {
       result.camera = this.camera;

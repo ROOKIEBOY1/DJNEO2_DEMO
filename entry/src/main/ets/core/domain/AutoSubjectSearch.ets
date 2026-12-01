@@ -3,7 +3,7 @@ export const TURN_SECONDS: number = 2;
 export const TIMEOUT_MS: number = 120000;
 
 export interface SubjectSearchResult {
-  status: 'found' | 'not_found' | 'ambiguous';
+  status: 'found' | 'not_found' | 'ambiguous' | 'manual_selection';
   subjectId?: number;
   message?: string;
 }
@@ -50,7 +50,7 @@ export class AutoSubjectSearch {
     }
   }
 
-  async find(port: AutoSubjectSearchPort): Promise<number> {
+  async find(port: AutoSubjectSearchPort): Promise<number | undefined> {
     if (this.active) throw new Error('已有主体搜索进行中，请先取消');
     const epoch = ++this.epoch;
     const deadlineMs = this.now() + TIMEOUT_MS;
@@ -75,6 +75,12 @@ export class AutoSubjectSearch {
           // A progress observer may synchronously cancel or replace this run.
           this.check(epoch, port, deadlineMs);
           return result.subjectId;
+        }
+        if (result.status === 'manual_selection') {
+          this.active = false;
+          this.update('manual_selection', result.message ?? '请点击画面中要拍的人');
+          this.check(epoch, port, deadlineMs);
+          return undefined;
         }
         if (result.status === 'ambiguous') {
           if (rechecked) throw new Error(`${result.message ? result.message + '；' : ''}仍无法明确区分主体，请补充衣着、位置等描述`);
@@ -109,7 +115,7 @@ export class AutoSubjectSearch {
 
   private validate(result: SubjectSearchResult): void {
     if (!result || typeof result !== 'object' ||
-      !['found', 'not_found', 'ambiguous'].includes(result.status) ||
+      !['found', 'not_found', 'ambiguous', 'manual_selection'].includes(result.status) ||
       (result.message !== undefined && typeof result.message !== 'string')) {
       throw new Error('主体识别结果无效，已停止自动搜索');
     }

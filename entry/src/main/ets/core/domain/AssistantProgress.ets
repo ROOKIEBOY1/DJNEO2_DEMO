@@ -1,9 +1,19 @@
 import { ConsoleSnapshot } from './AppController';
 import { videoResultReady, videoResultPresentation, videoTransferActive, hasMediaTransferFeedback, subjectTaskSnapshot, subjectConfirmationLabel } from './AssistantFlightPresentation';
+import { POINTING_RECOVERY_MESSAGE, POINTING_SEARCH_MESSAGE } from './SpatialPointing';
 
 export interface AssistantProgress { title: string; detail: string; busy: boolean; }
 
 export function assistantProgress(state: ConsoleSnapshot, status: string = ''): AssistantProgress {
+  const composition = state.autoComposition;
+  if (composition?.active === true) return { title: '小艺提示',
+    detail: composition.stage === 'framing' ? '正在寻找最佳构图点' : composition.message, busy: true };
+  if (state.lastOperation === '半身自动构图' && composition !== undefined &&
+    ['completed', 'failed', 'cancelled'].includes(composition.stage) &&
+    (status === '' || status === '飞机已确认起飞请求' || status === composition.message) &&
+    !subjectTaskSnapshot(state).active && state.closeup?.active !== true) {
+    return { title: '小艺提示', detail: composition.message, busy: false };
+  }
   if (state.busy && state.lastOperation === '执行连续基础运动') {
     return { title: '正在执行连续基础运动', detail: state.agentFeedback, busy: true };
   }
@@ -22,7 +32,18 @@ export function assistantProgress(state: ConsoleSnapshot, status: string = ''): 
   const task = subjectTaskSnapshot(state);
   const stage = task.stage;
   const action = task.plan?.action;
-  const currentSubjectPrompt = ['taking_off', 'scanning', 'selecting', 'confirm', 'plan'].includes(stage) ||
+  if (stage === 'composing') return { title: '小艺提示',
+    detail: task.message || '正在准备半身自动构图…', busy: true };
+  if (state.agentFeedback === POINTING_RECOVERY_MESSAGE) return {
+    title: '正在准备可选主体', detail: POINTING_RECOVERY_MESSAGE, busy: true
+  };
+  if (state.agentFeedback.startsWith(POINTING_SEARCH_MESSAGE)) return {
+    title: '正在寻找主体', detail: state.agentFeedback, busy: true
+  };
+  if (task.previewOnly && stage === 'confirming') return {
+    title: '正在锁定主体', detail: task.message, busy: true
+  };
+  const currentSubjectPrompt = ['taking_off', 'scanning', 'selecting', 'confirm', 'plan', 'waiting_event'].includes(stage) ||
     ['follow', 'circle', 'photo', 'record_start', 'select_subject'].includes(action ?? '') && ['starting', 'shooting', 'completed'].includes(stage);
   const closeup = state.closeup;
   if (closeup?.active === true && closeup.stage === 'returning') return transferProgress(state, true);
@@ -52,12 +73,19 @@ export function assistantProgress(state: ConsoleSnapshot, status: string = ''): 
       `${videoResultReady(state) ? `；${videoResultPresentation(state).detail}` : ''}`, busy: false
   };
   if (videoTransferActive(state)) return transferProgress(state, false);
+  if (stage === 'waiting_event') return { title: '等待画面事件',
+    detail: state.visualCapture?.message || task.message || '正在等待云端取流，请稍候。', busy: true };
   if (stage === 'taking_off') return { title: '无人机起飞并寻找主体',
     detail: '小艺正在启动无人机，悬停后将寻找你描述的主体…', busy: true };
   if (stage === 'scanning') return { title: task.entry === 'hover' ? '正在寻找主体' : '无人机起飞并寻找主体',
     detail: '小艺正在获取无人机实时画面，并扫描可选主体…', busy: true };
   if (stage === 'selecting') return { title: '正在寻找主体',
     detail: '小艺正在分析实时画面，将用高亮框标出目标主体…', busy: true };
+  if (stage === 'confirm' && task.manualSelectionRequired) return {
+    title: '请选择拍摄主体',
+    detail: status.startsWith('暂未检测到可选主体') || status.startsWith('请在画面中点选') ? status : task.message,
+    busy: false
+  };
   if (stage === 'confirm') return { title: `请${subjectConfirmationLabel(state)}`,
     detail: `小艺已用渐变高亮框标出目标，确认后将${confirmationNext(action)}。`, busy: false };
   if (stage === 'plan') return { title: '飞行方案已生成',

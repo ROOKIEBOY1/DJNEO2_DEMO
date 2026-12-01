@@ -63,6 +63,8 @@ export function taskProgressPresentation(state: ConsoleSnapshot): TaskProgressPr
   const stage = task.stage;
   const action = task.plan?.action;
   const compound = state.closeup?.active === true;
+  if (stage === 'composing') return { visible: false, title: '正在自动构图', lines: [] };
+  if (stage === 'waiting_event') return { visible: false, title: '等待画面事件', lines: [] };
   if (videoTransferActive(state) || !compound && (action === 'photo' || action === 'select_subject' || action === 'record_start')) {
     return { visible: false, title: '飞行任务进度', lines: [] };
   }
@@ -94,13 +96,14 @@ export function taskProgressPresentation(state: ConsoleSnapshot): TaskProgressPr
 }
 
 export function videoTransferActive(state: ConsoleSnapshot): boolean {
+  if (subjectTaskSnapshot(state).stage === 'composing') return false;
   // A deferred closeup group stays in its shooting step until both tasks finish.
   if (state.closeup?.active === true) return state.closeup.stage === 'returning';
   if (!state.videoCapturePending) return false;
   // Retrieval reports are newer evidence than generic workflow/native-task flags.
   if (hasMediaTransferFeedback(state)) return true;
   if (subjectTaskSnapshot(state).plan?.action === 'record_start' && state.recordingRequested) return false;
-  if (['taking_off', 'scanning', 'selecting', 'confirm', 'plan', 'starting'].includes(subjectTaskSnapshot(state).stage)) return false;
+  if (['taking_off', 'scanning', 'selecting', 'confirm', 'plan', 'waiting_event', 'starting'].includes(subjectTaskSnapshot(state).stage)) return false;
   return freshRecording(state) !== true && !state.nativeTask.activeOrUnknown;
 }
 
@@ -111,7 +114,7 @@ export function hasMediaTransferFeedback(state: ConsoleSnapshot): boolean {
 export function videoResultReady(state: ConsoleSnapshot): boolean {
   const task = subjectTaskSnapshot(state);
   const stage = task.stage;
-  const blocked = ['taking_off', 'scanning', 'selecting', 'confirm', 'plan', 'starting'].includes(stage);
+  const blocked = ['taking_off', 'composing', 'scanning', 'selecting', 'confirm', 'plan', 'waiting_event', 'starting'].includes(stage);
   // A completed local group remains playable when aircraft telemetry later expires or disconnects.
   // The controller retires this fact before starting another capture or ground workflow.
   const partial = partialCloseup(state);

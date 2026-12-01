@@ -306,11 +306,21 @@ export class FlightCommandService {
     this.nativeStopConfirmedAtValue = confirmedAtMs;
   }
 
-  releaseNativeTaskAfterHover(completionObservedAtMs?: number): OperationResult<boolean> {
+  releaseNativeTaskAfterHover(completionObservedAtMs?: number, allowCompositionTracking: boolean = false): OperationResult<boolean> {
     if (!this.nativeTaskMayFlyValue) return success(true);
     const telemetry = this.session.snapshot().telemetry;
     const flight = telemetry.flight; const task = telemetry.task; const camera = telemetry.camera;
     const startedAt = this.nativeStartedAtValue;
+    const trackingAt = telemetry.subject?.trackingAt ?? -Infinity;
+    const trackingAge = Date.now() - trackingAt;
+    const compositionTrackingHover = allowCompositionTracking && startedAt !== undefined &&
+      completionObservedAtMs !== undefined && completionObservedAtMs >= startedAt &&
+      (this.nativeStopConfirmedAtValue ?? -Infinity) >= completionObservedAtMs &&
+      task?.payloadHex === '0000000101' && task.observedAtMs >= completionObservedAtMs &&
+      flight?.modeRaw === 26 && flight.observedAtMs >= completionObservedAtMs &&
+      camera !== undefined && camera.observedAtMs >= completionObservedAtMs &&
+      telemetry.subject?.tracking === true && telemetry.subject.overlay.length === 1 &&
+      trackingAt >= completionObservedAtMs && trackingAge >= 0 && trackingAge <= 1000;
     const manualAfterCompletion = startedAt !== undefined && completionObservedAtMs !== undefined &&
       completionObservedAtMs >= startedAt && task !== undefined && flight !== undefined && camera !== undefined &&
       task.modeRaw === 9 && [0, 5].includes(task.phaseRaw) && task.observedAtMs >= completionObservedAtMs &&
@@ -320,7 +330,8 @@ export class FlightCommandService {
       (telemetry.flightAgeMs ?? Infinity) > 1000 || (telemetry.taskAgeMs ?? Infinity) > 1000 ||
       (telemetry.cameraAgeMs ?? Infinity) > 1000 || flight === undefined || task === undefined || camera === undefined ||
       flight.observedAtMs < startedAt || task.observedAtMs < startedAt || camera.observedAtMs < startedAt ||
-      flight.modeRaw !== 6 || !flight.airborne || !flight.motorsOn || camera.recordingCandidate !== false ||
+      (flight.modeRaw !== 6 && !compositionTrackingHover) || !flight.airborne || !flight.motorsOn ||
+      camera.recordingCandidate !== false ||
       (!['0000000100', '0000000101', '0000000102', '0300000100', '0400000100'].includes(task.payloadHex) &&
         !manualAfterCompletion)) {
       return failure(ErrorLayer.TASK, 'NATIVE_HOVER_HANDOFF_REQUIRED', '请等待上一任务结束、相机空闲并恢复普通悬停后再拍摄');

@@ -6,12 +6,18 @@ import { promptAction, window } from '@kit.ArkUI';
 import { SubjectBox } from '../core/domain/SubjectObservation';
 import { DollyDemoWindow } from '../core/platform/DollyDemoWindow';
 import { AssistantSheet } from '../components/AssistantSheet';
+import { DroneAlbum } from '../components/DroneAlbum';
+import { PhotoPickerDemo } from '../components/PhotoPickerDemo';
 import { AssistantConversation } from '../core/domain/AssistantConversation';
 import { PreviewRecordingClock } from '../core/domain/PreviewRecordingClock';
 import { TaskStopNoticePresenter } from '../core/domain/TaskStopNotice';
+import { VoicePointingSample } from '../core/domain/SpatialPointing';
+import { VlxFlowEvent } from '../core/platform/VlxFlowBridge';
+import { util } from '@kit.ArkTS';
 
 interface HeaderView { title: string; detail: string; }
 interface DiagnosticView { label: string; value: string; }
+interface VlxFlowDefaults { url: string; token: string; }
 
 class VideoSurfaceController extends XComponentController {
   private surfaceId: string = '';
@@ -33,6 +39,10 @@ struct Index {
   private previewRecordingClock = new PreviewRecordingClock();
   private taskStopNotices = new TaskStopNoticePresenter();
   @State @Watch('assistantVisibilityChanged') showAssistant: boolean = false;
+  @State showDroneAlbum: boolean = false;
+  @State droneAlbumDetailOpen: boolean = false;
+  @State showPhotoPicker: boolean = false;
+  @State photoPickerDroneDetailOpen: boolean = false;
   @State showConsole: boolean = false;
   @State assistantHeight: number = 70;
   private assistantDragHeight: number = 70;
@@ -59,6 +69,11 @@ struct Index {
   @State cloudKeyInput: string = '';
   @State cloudSettingsBusy: boolean = false;
   @State cloudSettingsNote: string = '';
+  @State flowUrl: string = '';
+  @State flowToken: string = '';
+  @State mossDirect: boolean = false;
+  @State mossKeyInput: string = '';
+  @State flowInstruction: string = '当有人首次走入画面时，用一句中文报告其位置和动作。画面无变化时保持静默。';
 
   private assistantVisibilityChanged(): void {
     this.getUIContext().animateTo({ duration: 380, curve: Curve.Friction }, () => {
@@ -67,9 +82,15 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.prefillVlxFlow();
     const profile = this.selectedProfile();
     if (profile !== undefined) this.editProfile(profile);
     this.controller.setListener((snapshot: ConsoleSnapshot) => {
+      if (this.showDroneAlbum && (snapshot.session.generation !== this.state.session.generation ||
+        snapshot.session.sessionHex !== this.state.session.sessionHex ||
+        snapshot.selectedAircraftId !== this.state.selectedAircraftId)) {
+        this.showDroneAlbum = false;
+      }
       this.previewRecordingClock.observe(snapshot, Date.now());
       const restore = this.state.dollyDemo.stage !== 'closed' && snapshot.dollyDemo.stage === 'closed';
       if (this.state.agentConfirmation.length > 0 && snapshot.agentConfirmation.length === 0 &&
@@ -89,16 +110,102 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.showDroneAlbum = false;
+    this.showPhotoPicker = false;
+    this.controller.cancelVisualCapture();
     this.controller.stopGimbal('离开页面');
     this.stopVlmListening();
     this.controller.cancelAgentAction();
     this.controller.video.detach();
+    this.controller.stopFrameObservation();
+    this.mossKeyInput = '';
+    this.controller.configureMossObservation(this.mossDirect, '');
+    this.flowToken = '';
+    this.syncVisualCaptureRelay();
     this.keepVideoScreenOn(false);
     this.controller.setListener(undefined);
   }
 
+  onBackPress(): boolean {
+    if (this.showPhotoPicker) {
+      if (this.photoPickerDroneDetailOpen) this.photoPickerDroneDetailOpen = false;
+      else this.showPhotoPicker = false;
+      return true;
+    }
+    if (!this.showDroneAlbum) return false;
+    if (this.droneAlbumDetailOpen) this.droneAlbumDetailOpen = false;
+    else this.showDroneAlbum = false;
+    return true;
+  }
+
+  private openDroneAlbum(): void {
+    this.showPhotoPicker = false;
+    this.droneAlbumDetailOpen = false;
+    this.showDroneAlbum = true;
+  }
+
+  private openPhotoPicker(): void {
+    this.showDroneAlbum = false;
+    this.photoPickerDroneDetailOpen = false;
+    this.showPhotoPicker = true;
+  }
+
   private ageText(age?: number): string {
     return age === undefined ? '--' : `${age} ms`;
+  }
+
+  private flowActive(): boolean {
+    return this.state.vlxFlow.phase === 'connecting' || this.state.vlxFlow.phase === 'running';
+  }
+
+  private prefillVlxFlow(): void {
+    try {
+      const context = this.getUIContext().getHostContext();
+      if (context === undefined) return;
+      const bytes = context.resourceManager.getRawFileContentSync('vlx-flow-defaults.json');
+      const defaults = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(bytes)) as VlxFlowDefaults;
+      if (typeof defaults?.url !== 'string' || typeof defaults.token !== 'string') return;
+      if (this.flowUrl.trim().length === 0) this.flowUrl = defaults.url;
+      if (this.flowToken.length === 0 && this.flowUrl.trim() === defaults.url) this.flowToken = defaults.token;
+    } catch (_) {
+      // Builds without the optional local resource use the editable inputs.
+    } finally {
+      this.syncVisualCaptureRelay();
+    }
+  }
+
+  private syncVisualCaptureRelay(): void {
+    this.controller.configureVisualCaptureRelay(this.flowUrl, this.flowToken);
+  }
+
+  private updateFlowUrl(value: string): void {
+    if (value.trim() !== this.flowUrl.trim()) this.flowToken = '';
+    this.flowUrl = value; this.syncVisualCaptureRelay();
+  }
+
+  private updateFlowToken(value: string): void {
+    this.flowToken = value; this.syncVisualCaptureRelay();
+  }
+
+  private selectObservationProvider(moss: boolean): void {
+    this.mossDirect = moss;
+    this.controller.configureMossObservation(moss, this.mossKeyInput);
+  }
+
+  private updateMossKey(value: string): void {
+    this.mossKeyInput = value;
+    this.controller.configureMossObservation(this.mossDirect, value);
+  }
+
+  private returnFromSettings(): void {
+    this.controller.stopFrameObservation();
+    this.syncVisualCaptureRelay();
+    this.controller.stopGimbal('退出设置'); this.showConsole = false; this.showAssistant = true;
+  }
+
+  private flowEventTitle(event: VlxFlowEvent): string {
+    const time = new Date(event.receivedAtMs).toLocaleTimeString();
+    return `${time}  ${event.type === 'alert' ? '事件' : '描述'}`;
   }
 
   private connectionLabel(): string {
@@ -112,6 +219,7 @@ struct Index {
 
   private async runVoiceControl(): Promise<void> {
     if (this.exportingVlmSample) return;
+    this.prefillVlxFlow();
     this.exportingVlmSample = true;
     this.vlmListeningActive = true;
     this.vlmSampleStatus = '正在打开麦克风…';
@@ -121,10 +229,11 @@ struct Index {
       const generation = this.state.flight.generation;
       while (this.vlmListeningActive && this.state.flight.generation === generation) {
         waitingForFollowUp = selectedId !== undefined;
+        let pointingSample: VoicePointingSample | undefined;
         const description = await this.controller.listenForSubjectDescription(() => {
           this.vlmSampleStatus = selectedId === undefined ? '请说你想选谁或执行什么动作…' :
             `已选中主体 #${selectedId}，可以继续说「换成另外一个」`;
-        }, waitingForFollowUp);
+        }, waitingForFollowUp, (sample: VoicePointingSample): void => { pointingSample = sample; });
         waitingForFollowUp = false;
         if (!this.vlmListeningActive || this.state.flight.generation !== generation) return;
         const localFlight = await this.controller.executeLocalFlightVoice(description);
@@ -133,7 +242,7 @@ struct Index {
           return;
         }
         this.vlmSampleStatus = `已听到「${description}」，正在理解…`;
-        const outcome = await this.controller.runCloudVoiceRequest(description);
+        const outcome = await this.controller.runCloudVoiceRequest(description, pointingSample);
         selectedId = outcome.subjectId;
         if (this.vlmListeningActive) this.vlmSampleStatus = outcome.message;
         if (outcome.confirmationRequired || selectedId === undefined) return;
@@ -262,6 +371,63 @@ struct Index {
   }
 
   @Builder
+  FlowPanel() {
+    Column({ space: 8 }) {
+      this.SectionHeader({ title: '画面观察', detail: '' })
+      Row({ space: 8 }) {
+        Button('VLX-Flow 中转').layoutWeight(1)
+          .buttonStyle(this.mossDirect ? ButtonStyleMode.NORMAL : ButtonStyleMode.EMPHASIZED)
+          .enabled(!this.flowActive()).onClick(() => this.selectObservationProvider(false))
+        Button('MOSS 手机直连').layoutWeight(1)
+          .buttonStyle(this.mossDirect ? ButtonStyleMode.EMPHASIZED : ButtonStyleMode.NORMAL)
+          .enabled(!this.flowActive()).onClick(() => this.selectObservationProvider(true))
+      }.width('100%')
+      if (this.mossDirect) {
+        Text('观察时，手机把无人机画面直接发送给 MOSS。密钥只在当前页面会话中使用。')
+          .width('100%').fontSize(12).fontColor('#667085')
+        TextInput({ text: this.mossKeyInput, placeholder: 'MOSS API Key' })
+          .width('100%').type(InputType.Password).enabled(!this.flowActive())
+          .onChange((value: string) => this.updateMossKey(value))
+      } else {
+        TextInput({ text: this.flowUrl, placeholder: '中转 WebSocket 地址（ws:// 或 wss://）' })
+          .width('100%').enabled(!this.flowActive()).onChange((value: string) => this.updateFlowUrl(value))
+        TextInput({ text: this.flowToken, placeholder: '中转访问令牌（如已配置）' })
+          .width('100%').type(InputType.Password).enabled(!this.flowActive())
+          .onChange((value: string) => this.updateFlowToken(value))
+      }
+      TextArea({ text: this.flowInstruction, placeholder: '描述要观察的事件或画面变化' })
+        .width('100%').height(76).enabled(!this.flowActive())
+        .onChange((value: string) => this.flowInstruction = value)
+      Row({ space: 8 }) {
+        Button('开始观察').layoutWeight(1)
+          .enabled(!this.flowActive() && this.flowInstruction.trim().length > 0 &&
+            (this.mossDirect ? this.mossKeyInput.trim().length > 0 : this.flowUrl.trim().length > 0))
+          .onClick(() => {
+            this.controller.startFrameObservation(this.flowInstruction).catch((error: Error) => {
+              promptAction.showToast({ message: error.message || '画面观察启动失败' });
+            });
+          })
+        Button('停止').layoutWeight(1).buttonStyle(ButtonStyleMode.NORMAL).enabled(this.flowActive())
+          .onClick(() => this.controller.stopFrameObservation())
+      }.width('100%')
+      Text(this.state.vlxFlow.label).width('100%').fontSize(13)
+        .fontColor(this.state.vlxFlow.phase === 'error' ? '#B42318' : '#344054')
+      if (this.state.vlxFlow.sentFrames > 0 || this.state.vlxFlow.droppedFrames > 0) {
+        Text(`已发送 ${this.state.vlxFlow.sentFrames} 帧 · 丢弃 ${this.state.vlxFlow.droppedFrames} 帧`)
+          .width('100%').fontSize(12).fontColor('#667085')
+      }
+      ForEach(this.state.vlxFlow.events, (event: VlxFlowEvent) => {
+        Column({ space: 3 }) {
+          Text(this.flowEventTitle(event)).fontSize(12)
+            .fontColor(event.type === 'alert' ? '#B54708' : '#475467')
+          Text(event.text).fontSize(14).fontColor('#1D2939')
+        }.width('100%').alignItems(HorizontalAlign.Start)
+          .padding(8).backgroundColor('#F9FAFB').borderRadius(4)
+      }, (event: VlxFlowEvent, index: number) => `${index}:${event.receivedAtMs}:${event.type}`)
+    }.width('100%')
+  }
+
+  @Builder
   controlConsole() {
     Column() {
       Row() {
@@ -270,12 +436,14 @@ struct Index {
             .gesture(LongPressGesture({ repeat: false, duration: 1000 }).onAction(() => {
               this.showEngineering = !this.showEngineering;
               if (!this.showEngineering) {
-                this.controller.stopGimbal('退出设置'); this.showConsole = false; this.showAssistant = true;
+                this.returnFromSettings();
               }
             }))
           Text(this.showEngineering ? '设置 · 长按标题返回' : '长按标题进入设置').fontSize(12).fontColor('#667085')
-        }.alignItems(HorizontalAlign.Start)
-        Blank()
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Button('无人机相册', { type: ButtonType.Normal }).fontSize(12).fontColor('#344054')
+          .backgroundColor('#F2F4F7').height(34).padding({ left: 8, right: 8 }).borderRadius(8)
+          .margin({ right: 8 }).onClick(() => this.openDroneAlbum())
         Text(this.connectionLabel()).fontSize(12).fontColor('#344054')
           .backgroundColor('#F2F4F7').padding(7).borderRadius(4)
           .onClick(() => this.controller.ensureReadyConnection())
@@ -624,6 +792,8 @@ struct Index {
             }
           }.width('100%').padding(8).backgroundColor('#F2F4F7').borderRadius(4)
 
+          this.FlowPanel()
+
           if (this.showEngineering) {
             this.SectionHeader({ title: '相机与媒体', detail: this.state.recordingRequested ? '录像请求已发送' : '相机待机' })
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
@@ -702,6 +872,10 @@ struct Index {
           Blank().height(32)
         }.width('100%').padding({ left: 16, right: 16 })
       }.layoutWeight(1).scrollBar(BarState.Auto)
+      if (this.state.autoComposition?.active === true || this.state.lastOperation === '半身自动构图') {
+        Text(`小艺提示：${this.state.autoComposition?.message ?? ''}`).width('100%').fontSize(13)
+          .fontColor('#475467').padding({ left: 16, right: 16, top: 8, bottom: 4 })
+      }
       Row({ space: 10 }) {
         Button('起飞').layoutWeight(1).height(52).backgroundColor('#B54708')
           .enabled(!this.state.busy && this.state.session.phase === 'ready' &&
@@ -739,6 +913,14 @@ struct Index {
       Image($r('app.media.demo_desktop_background')).width('100%').height('100%').objectFit(ImageFit.Cover)
       if (this.showConsole) this.controlConsole()
       else this.assistantContent()
+      if (this.showPhotoPicker) {
+        PhotoPickerDemo({ aircraftName: this.selectedProfile()?.displayName ?? '',
+          aircraftSessionKey: `${this.state.session.generation}/${this.state.session.sessionHex}/${this.state.selectedAircraftId}`,
+          droneDetailOpen: $photoPickerDroneDetailOpen, onClose: () => { this.showPhotoPicker = false; } })
+      } else if (this.showDroneAlbum) {
+        DroneAlbum({ aircraftName: this.selectedProfile()?.displayName ?? '', detailOpen: $droneAlbumDetailOpen,
+          onClose: () => { this.showDroneAlbum = false; } })
+      }
     }.width('100%').height('100%')
       .onAreaChange((_oldArea: Area, newArea: Area) => {
         const height = Number(newArea.height);
@@ -751,7 +933,12 @@ struct Index {
     AssistantSheet({ expanded: $showAssistant, conversation: this.assistantConversation, recordingClock: this.previewRecordingClock, onClose: () => {
       this.showAssistant = false; this.videoSurface.restore();
     },
-      onSettings: () => { this.showConsole = true; this.showEngineering = true; this.showAssistant = false; },
+      onOpenDroneAlbum: () => this.openDroneAlbum(),
+      onOpenPhotoPicker: () => this.openPhotoPicker(),
+      onSettings: () => {
+        this.prefillVlxFlow();
+        this.showConsole = true; this.showEngineering = true; this.showAssistant = false;
+      },
       onResizeStart: () => { this.assistantDragHeight = this.assistantHeight; },
       onResize: (offsetY: number) => {
         this.assistantHeight = Math.max(45, Math.min(100, this.assistantDragHeight - offsetY / this.pageHeight * 100));

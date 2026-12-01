@@ -13,7 +13,7 @@ async function fixture({initialIds=[],initialSelected,afterTurnIds=[23],select,f
   const flags={ids:initialIds,selected:initialSelected,turning:false,decoderEpoch:1,releaseAt:undefined,centerAt:undefined,reliable:true,actionFresh:true,paused:false};
   const record=(kind,detail={})=>events.push({kind,at:Date.now(),...detail});
   const boxes=()=>flags.ids.map(id=>({id,left:.1,top:.1,width:.2,height:.6}));
-  const state=()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+  const state=()=>({phase:'ready',generation:1,deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
     flightAgeMs:0,flight:{observedAtMs:Date.now(),airborne:true,motorsOn:true,modeRaw:flags.selected===undefined?6:26},
     taskAgeMs:0,task:{observedAtMs:Date.now(),phaseRaw:0,modeRaw:0,payloadHex:'0000000100'},
     cameraAgeMs:0,camera:{observedAtMs:Date.now(),recordingCandidate:false},
@@ -40,6 +40,16 @@ async function fixture({initialIds=[],initialSelected,afterTurnIds=[23],select,f
       restart(){record('restart');throw Error('automatic search must not restart paused decoder');}},
     emit(){},log(message){record('log',{message});}});
   await c.flight.takeoff(true);
+  // These replays begin after composition and exercise the later target search.
+  c.compositionSelection={sessionGeneration:session.snapshot().generation,
+    flightGeneration:c.flight.snapshot().generation,afterMs:0,ready:true};
+  const prepareComposition=c.prepareSubjectTaskComposition.bind(c);
+  c.prepareSubjectTaskComposition=async checkOwner=>{
+    checkOwner?.();
+    assert.equal(c.currentCompositionSelection()?.ready,true,'the target-search replay requires a current completed composition');
+    // An intentionally empty target view belongs to this replay, not a second composition/person-presence pass.
+    return flags.ids.length===0?false:prepareComposition(checkOwner);
+  };
   const move=c.flight.move.bind(c.flight);
   c.flight.move=async(direction,seconds,...rest)=>{record('turn',{direction,seconds});return move(direction,seconds,...rest);};
   c.waitForAutomaticSubjectScan=async()=>{};c.pollAutoSubjectScan=async()=>{};

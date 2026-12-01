@@ -19,7 +19,7 @@ function fixture(options={}){
   const subject=()=>({candidates:candidates(),candidateCount:candidates().length,detectionAt:Date.now(),trackingAt:Date.now(),
     tracking:selected!==undefined,overlay:selected===undefined?boxes:[boxes.find(box=>box.id===selected)],
     selectedIdCandidate:selected,scanStateRaw:1});
-  const state=()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+  const state=()=>({generation:1,phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
     flight:{airborne:true,motorsOn:true,modeRaw:mode,observedAtMs:Date.now()},flightAgeMs:flags.flightAge,
     task:{phaseRaw:flags.taskPhase,modeRaw:flags.taskMode,observedAtMs:Date.now()},taskAgeMs:flags.taskAge,
     camera:{recordingCandidate:flags.recording,observedAtMs:Date.now()},cameraAgeMs:flags.cameraAge,
@@ -38,6 +38,20 @@ function fixture(options={}){
     flight:{newCancellationToken:()=>new CancellationToken(generation),
       snapshot:()=>({generation,takeoffSent:true,takeoffAcknowledged:true,nativeTaskMayFly:flags.nativeMayFly,
       movementActive:flags.movement,landRequested:flags.landing,landSent:false})}});
+  // These entry/confirmation replays begin after this flight's composition handoff.
+  const markCompositionReady=()=>{c.compositionSelection={sessionGeneration:state().generation,
+    flightGeneration:c.flight.snapshot().generation,afterMs:Date.now(),renderedFrames:1,ready:true};};
+  markCompositionReady();
+  // An empty current view invalidates that handoff and requires presence before recomposing.
+  c.waitForCompositionPeople=async check=>{
+    check();events.push(['people']);
+    if(flags.candidateIds.length===0)await c.pollAutoSubjectScan();
+    check();
+  };
+  c.autoComposition={compose:async(_token,_restore,checkOwner)=>{
+    checkOwner?.();events.push(['compose']);markCompositionReady();checkOwner?.();
+    return {ok:true,data:'半身自动构图已完成'};
+  }};
   c.captureAgentObservation=async()=>{
     const current=state(),id=`airborne-${++request}`;c.latestAgentRequestId=id;
     events.push(['frame',selected]);

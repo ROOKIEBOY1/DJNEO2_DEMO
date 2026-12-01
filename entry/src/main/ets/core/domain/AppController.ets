@@ -1,10 +1,12 @@
 import { NativeTaskConfig, NativeTaskService, NativeTaskSnapshot } from './NativeTaskService';
+import { AutoCompositionService, AutoCompositionSnapshot } from './AutoCompositionService';
 import { TelemetryObservation } from './TelemetryStore';
 import { GimbalControl, GimbalControlContext, GimbalControlPort, GimbalControlPose,
   GimbalControlSnapshot, GimbalDirection } from './GimbalControl';
 import { DollyFraming, NativeTaskKind } from '../protocol/NativeTaskCodec';
 import { VoiceMotion } from './VoiceMotion';
 import * as nativeVideo from 'libneovideo.so';
+import { OrderedVideoInput } from '../media/OrderedVideoInput';
 import { VideoPreview, VideoPreviewSnapshot, videoSessionIdentity } from '../media/VideoPreview';
 import { VideoKeyframeRecovery, VideoKeyframeRecoveryInput, VideoKeyframeRecoverySnapshot,
   VideoKeyframeRequestReason } from '../media/VideoKeyframeRecovery';
@@ -15,7 +17,7 @@ import { CameraService } from './CameraService';
 import { DroneSession, DroneSessionSnapshot } from './DroneSession';
 import { FlightCommandService, FlightCommandSnapshot } from './FlightCommandService';
 import { MediaRepository } from '../media/MediaRepository';
-import { MediaKind } from '../media/MediaDirectory';
+import { MediaEntry, MediaKind } from '../media/MediaDirectory';
 import { GallerySaver } from '../platform/GallerySaver';
 import { common } from '@kit.AbilityKit';
 import { GalleryVideoReceiver } from '../media/GalleryVideoReceiver';
@@ -37,9 +39,16 @@ import { Context } from '@kit.AbilityKit';
 import { LocalSpeechRecognizer } from '../platform/LocalSpeechRecognizer';
 import { AircraftProfileStore, AircraftProfileSummary } from '../profile/AircraftProfileStore';
 import { NeoWifiLink } from '../platform/NeoWifiLink';
+import { VlxFlowBridge, VlxFlowCloudReadState, VlxFlowEvent, VlxFlowObservationListener, VlxFlowSnapshot, VlxFlowVideoState } from '../platform/VlxFlowBridge';
+import { MossFrame, MossRealtime } from '../platform/MossRealtime';
+import { isUnambiguousVisualCaptureSubject, mayHaveVisualCaptureCondition, VisualCaptureIntent,
+  VISUAL_CAPTURE_HIT_TEXT } from './VisualCaptureIntent';
 import { SubjectBox, selectedSubjectOverlay } from './SubjectObservation';
 import { SubjectTaskWorkflow, SubjectTaskSnapshot, SubjectTaskPort } from './SubjectTaskWorkflow';
-import { ManualSubjectContext, ManualSubjectPick, manualSubjectCandidates } from './ManualSubjectSelection';
+import { ManualSubjectContext, ManualSubjectPick, freshSubjectCandidates, manualSubjectCandidates } from './ManualSubjectSelection';
+import { VoicePointingSample, SpatialPointingMode, spatialPointingMode, matchingPointingCandidate, preferredPointingFrame,
+  hasSpokenPointingAppearance, POINTING_FRAME_WINDOW_MS, POINTING_RECOVERY_MESSAGE, POINTING_SEARCH_MESSAGE } from './SpatialPointing';
+import { newPointingCandidates, stableNewPointingCandidates } from './PointingSearch';
 import { AutoSubjectSearch, SubjectSearchResult } from './AutoSubjectSearch';
 import { SEARCH_PICTURE_WAIT_MS, searchPictureNeedsRecovery, SubjectSearchFrameUnavailable,
   SubjectSearchPictureStability } from './SubjectSearchPicture';
@@ -53,7 +62,8 @@ import { movieMediaReady, movieSourceReady } from '../media/MovieEligibility';
 import { NativeMovieFiles, nativeMoviePort } from '../platform/NativeMovieExport';
 import { image } from '@kit.ImageKit';
 import { canApplyVlmSelection, closestFrameSubjects, markVlmCandidates, trackedSubjectId, VlmFrame } from '../media/VlmFrame';
-import { AgentAction, AgentObservation, AgentOutcome, AgentResponse, DirectFlightAction, parseDirectFlightVoice, parseDirectStopVoice, agentActionLabel, agentNeedsConfirmation,
+import { AgentAction, AgentObservation, AgentOutcome, AgentResponse, DirectFlightAction, parseDirectCompositionVoice,
+  parseDirectFlightVoice, parseDirectStopVoice, agentActionLabel, agentNeedsConfirmation,
   actionNeedsSubjectSelection, agentObservationTimeoutMs, validateAgentAction, validateAgentResponse } from './AgentAction';
 
 export interface ConsoleSnapshot {
@@ -79,6 +89,7 @@ export interface ConsoleSnapshot {
   recordingRequested: boolean;
   voice: VoiceCommandSnapshot;
   nativeTask: NativeTaskSnapshot;
+  autoComposition?: AutoCompositionSnapshot;
   nativeConfig: NativeTaskConfig;
   calibrationSummary: string;
   defaultMovementSeconds: number;
@@ -88,6 +99,8 @@ export interface ConsoleSnapshot {
   lastError: string;
   logs: string[];
   videoPreview: VideoPreviewSnapshot;
+  vlxFlow: VlxFlowSnapshot;
+  visualCapture?: VisualCaptureStatus;
   videoKeyframeRecovery?: VideoKeyframeRecoverySnapshot;
   agentConfirmation: string;
   agentFeedback: string;
@@ -108,6 +121,48 @@ export interface ConsoleSnapshot {
 }
 
 interface PendingAgentAction { observation: AgentObservation; command: AgentAction; expiresAt: number; }
+type VisualCapturePhase = 'preparing' | 'waiting' | 'triggered' | 'stopped';
+interface VisualCaptureStatus {
+  phase: VisualCapturePhase;
+  message: string;
+  observationInstruction?: string;
+}
+interface VisualCaptureRelay { url: string; token: string; }
+interface VisualCaptureSession {
+  intent: VisualCaptureIntent;
+  relay?: VisualCaptureRelay;
+  mossKey?: string;
+  preparation?: CancellationToken;
+  wait?: VisualCaptureWait;
+  triggerStatus?: VisualCaptureStatus;
+}
+interface VisualCaptureWait {
+  subjectId: number;
+  isCurrent: () => boolean;
+  deadlineMs: number;
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer?: number;
+  liveInput: boolean;
+  videoState: VlxFlowVideoState;
+  cloudReadState: VlxFlowCloudReadState;
+  cloudHasRead: boolean;
+  liveSinceMs?: number;
+}
+const VISUAL_CAPTURE_WAIT_MS: number = 120000;
+const VISUAL_CAPTURE_REPORT_MAX_AGE_MS: number = 1500;
+const VISUAL_CAPTURE_MANUAL_SUBJECT_PROMPT: string = '请点击画面中要拍的人，再确认主体并开始观察';
+type SearchTurnDirection = 'turn_left' | 'turn_right';
+interface PointingTurnView { frame: VlmFrame; initialIds: Set<number>; candidates: SubjectBox[]; decoderEpoch: number; }
+interface CompositionSelection {
+  sessionGeneration: number;
+  flightGeneration: number;
+  afterMs: number;
+  scanReadyAt?: number;
+  renderedFrames: number;
+  decoderEpoch?: number;
+  ready: boolean;
+}
 
 export interface DollyDemoSnapshot {
   stage: string;
@@ -138,9 +193,23 @@ export class AppController {
   // Legacy field/API aliases share this single generic owner; no dolly-only selection state remains.
   private readonly groundDolly = new SubjectTaskWorkflow((): void => this.emit());
   readonly video: VideoPreview = new VideoPreview(nativeVideo);
+  readonly vlxFlow: VlxFlowBridge = new VlxFlowBridge((): void => {
+    if (!this.videoSessionEnabled || !this.session.isReliableLinkFresh()) return;
+    this.session.requestVideoKeyframe('automatic').catch((error: Error) => {
+      this.log(`VLX-Flow 关键帧请求未发出：${error.message}`);
+    });
+  });
+  private readonly mossObservation: MossRealtime = new MossRealtime((message: string): void => this.log(message));
+  private mossDirect: boolean = false;
+  private mossObservationKey: string = '';
+  private orderedVideoInput?: OrderedVideoInput;
   readonly session: DroneSession;
   readonly flight: FlightCommandService;
   readonly nativeTasks: NativeTaskService;
+  private readonly autoComposition: AutoCompositionService;
+  private compositionWork?: Promise<void>;
+  private compositionSelection?: CompositionSelection;
+  private compositionPresenceMessage?: string;
   readonly media: MediaRepository;
   readonly camera: CameraService;
   readonly voice: VoiceCommandAdapter = new VoiceCommandAdapter();
@@ -154,6 +223,7 @@ export class AppController {
   private videoDiagnosticsAt: number = 0;
   private previewMaxLagMs: number = 0;
   private videoSessionEnabled: boolean = false;
+  private videoSessionId: string = '';
   private keyframeRecovery?: VideoKeyframeRecovery;
   private lastKeyframeLog: string = '';
   private readonly keyframeClock: () => number = (): number =>
@@ -172,6 +242,7 @@ export class AppController {
   private autoScanRunning: boolean = false;
   private autoScanMessage: string = '起飞悬停后自动扫描主体';
   private selectedSubjectId?: number;
+  private pointingAnchor?: SubjectBox;
   private vlmFramePending: boolean = false;
   private vlmFrameOwner: number = 0;
   private vlmFrameRetired: number = 0;
@@ -193,11 +264,17 @@ export class AppController {
   private agentMediaIndex: number = 0;
   private readonly cloudKeys: CloudVlmKeyStore = new CloudVlmKeyStore();
   private readonly cloudVlm: CloudVlmClient;
+  private visualCaptureRelay?: VisualCaptureRelay;
+  private visualCaptureSession?: VisualCaptureSession;
+  private visualCaptureStatus?: VisualCaptureStatus;
   private cloudInitialized: boolean = false;
   private cloudInitialization?: Promise<void>;
   private cloudVlmConfigured: boolean = false;
   private cloudVlmStatus: string = '手机直连DeepSeek，等待读取配置';
   private readonly gallerySaver: GallerySaver = new GallerySaver();
+  private droneAlbumSession: string = '';
+  private readonly droneAlbumEntries: Map<string, MediaEntry> = new Map<string, MediaEntry>();
+  private droneAlbumDownloadActive: boolean = false;
   private readonly galleryVideoReceiver: GalleryVideoReceiver = new GalleryVideoReceiver();
   private readonly captureMedia: CaptureMedia;
   private demoStage: string = 'closed';
@@ -237,6 +314,8 @@ export class AppController {
     this.camera = new CameraService(this.session, this.media);
     this.captureMedia = new CaptureMedia(this.session, this.media, filesDirectory);
     this.nativeTasks = new NativeTaskService(this.session, this.flight, this.camera);
+    this.autoComposition = new AutoCompositionService(this.session, this.flight,
+      (message: string): void => this.log(message), (): void => this.emit());
     try {
       const path = `${filesDirectory}/voice-calibration.json`;
       if (fileIo.accessSync(path)) this.motion.importJson(fileIo.readTextSync(path));
@@ -246,12 +325,23 @@ export class AppController {
       this.log(message);
       this.emit();
     });
-    this.session.setVideoFrameListener((frame: Uint8Array) => this.video.submit(frame));
+    this.session.setVideoFrameListener((frame: Uint8Array): void => {
+      if (this.videoSessionId.length === 0) return;
+      if (this.orderedVideoInput === undefined) {
+        this.orderedVideoInput = new OrderedVideoInput(
+          (): nativeVideo.VideoFrameOrder => nativeVideo.createVideoFrameOrder(),
+          (ordered: Uint8Array): void => {
+            this.video.submit(ordered);
+            this.vlxFlow.submit(ordered);
+          });
+      }
+      this.orderedVideoInput.push(frame);
+    });
     this.session.setCameraTelemetryListener((): void => this.observeShootingTelemetry());
     this.session.setTaskTelemetryListener((observation: TelemetryObservation): void => this.observeTaskTelemetry(observation));
     this.session.setListener((state: DroneSessionSnapshot) => {
       this.gimbalControl?.observe();
-      this.video.setSession(this.videoSessionEnabled ? videoSessionIdentity(state.phase, state.sessionHex) : '');
+      this.setVideoSession(this.videoSessionEnabled ? videoSessionIdentity(state.phase, state.sessionHex) : '');
       this.pollVideoKeyframeRecovery();
       this.emit();
       this.pollAutomaticMedia().catch((error: Error) => this.recordException('自动取回原片', error));
@@ -442,14 +532,19 @@ export class AppController {
     const session = this.session.snapshot();
     this.updateDollyDemo(session, circle);
     const subject = session.telemetry.subject;
+    const subjectTask = this.groundDolly.snapshot();
+    const preview = this.video.snapshot();
+    const anchor = this.pointingAnchor;
+    const pointingBox = subjectTask.previewOnly && anchor !== undefined && subjectTask.subjectId === anchor.id ?
+      matchingPointingCandidate(anchor, freshSubjectCandidates(subject, preview, Date.now())) : undefined;
     const candidate = this.dollyDemoHasTrack(session, this.demoCandidate?.id) ? subject?.overlay[0] :
       subject?.candidateCount === 1 && subject.candidates[0].id === this.demoCandidate?.id ? subject.candidates[0] : undefined;
     const result: ConsoleSnapshot = {
       movie: this.movieComposer.snapshot(), moviePreparing: this.moviePreparing, movieSaving: this.movieSaving,
       movieCanCompose: false,
       closeup: this.closeupSequence.snapshot(),
-      subjectTask: this.groundDolly.snapshot(),
-      groundDolly: this.groundDolly.snapshot(),
+      subjectTask: subjectTask,
+      groundDolly: subjectTask,
       dollyDemo: { stage: this.demoStage, message: this.demoMessage, videoUri: this.demoVideoUri, candidate: candidate },
       aircraftProfiles: this.profiles.list(),
       selectedAircraftId: this.profiles.selectedId(),
@@ -465,6 +560,8 @@ export class AppController {
       recordingRequested: camera.recordingRequested,
       voice: this.voice.snapshot(),
       nativeTask: circle,
+      autoComposition: this.compositionPresenceMessage === undefined ? this.autoComposition?.snapshot() :
+        { stage: 'waiting_hover', message: this.compositionPresenceMessage, active: true, taskMayBeActive: false },
       nativeConfig: { radiusMeters: this.nativeConfig.radiusMeters, framing: this.nativeConfig.framing,
         zoom: this.nativeConfig.zoom, retreat: this.nativeConfig.retreat },
       calibrationSummary: this.motion.summary(),
@@ -474,7 +571,9 @@ export class AppController {
       lastErrorLayer: this.lastErrorLayerValue,
       lastError: this.lastErrorValue,
       logs: this.logsValue.slice(),
-      videoPreview: this.video.snapshot(),
+      videoPreview: preview,
+      vlxFlow: this.observationSnapshot(),
+      visualCapture: this.visualCaptureStatus,
       videoKeyframeRecovery: this.keyframeRecovery?.snapshot(),
       agentConfirmation: this.pendingAgentAction === undefined ? '' : agentActionLabel(this.pendingAgentAction.command) +
         (!this.pendingAgentAction.observation.context.airborne &&
@@ -489,7 +588,8 @@ export class AppController {
       subjectScanStatus: this.autoScanMessage,
       gimbal: this.gimbalService().snapshot(),
       faceProbeReport: this.faceProbeReport,
-      selectedSubjectOverlay: selectedSubjectOverlay(subject, this.selectedSubjectId)
+      selectedSubjectOverlay: subjectTask.previewOnly ? (pointingBox === undefined ? [] : [pointingBox]) :
+        selectedSubjectOverlay(subject, this.selectedSubjectId)
     };
     result.movieCanCompose = movieSourceReady(result);
     return result;
@@ -814,7 +914,7 @@ export class AppController {
       `${this.connectionRecoveryReason || '图传或飞行、任务、相机状态未就绪'}`);
     this.cancelOperations();
     this.videoSessionEnabled = false;
-    this.video.setSession('');
+    this.setVideoSession('', true);
     // No flight, task or camera command is replayed. A new handshake resets both
     // the aircraft stream session and our decoder's retained configuration.
     await this.session.disconnect();
@@ -960,7 +1060,10 @@ export class AppController {
         }
         const count = telemetry.subject?.candidateCount;
         manualTask = telemetry.task !== undefined && [0, 5].includes(telemetry.task.phaseRaw) && telemetry.task.modeRaw === 9;
-        if (!manualTask && count === undefined) return failure<string>(ErrorLayer.TASK, 'SUBJECT_SCAN_BASELINE', '尚未收到有效候选状态');
+        const stoppedScan = restart && telemetry.subject?.scanStateRaw === 0;
+        if (!manualTask && count === undefined && !stoppedScan) {
+          return failure<string>(ErrorLayer.TASK, 'SUBJECT_SCAN_BASELINE', '尚未收到有效候选状态');
+        }
         if (!manualTask && (count ?? 0) > 0 && !restart) return success('飞机已回传候选，请查看实时视频下方的列表');
         if (Date.now() >= deadline) break;
         await new Promise<void>((resolve: () => void) => setTimeout(resolve, 100));
@@ -1111,9 +1214,10 @@ export class AppController {
     this.connectionEpoch++;
     this.captureMedia.reset();
     this.videoSessionEnabled = false;
-    this.video.setSession('');
+    this.setVideoSession('', true);
     this.cancelOperations();
     await this.run('断开', async () => {
+      await this.stopAutoCompositionBeforeLanding();
       if (this.nativeTasks.activeOrUnknown()) this.recordResult('停止原生任务', await this.nativeTasks.stop());
       const result = await this.flight.foregroundOnlySafetyShutdown();
       await this.wifi.leave();
@@ -1121,7 +1225,7 @@ export class AppController {
       return result;
     }, false);
   }
-  async takeoffConfirmed(): Promise<void> {
+  async takeoffConfirmed(automaticComposition: boolean = true): Promise<void> {
     if (this.busyValue) { this.log('当前操作未结束，未排队起飞'); this.emit(); return; }
     const current = this.flight.snapshot();
     if (current.takeoffSent || current.nativeTaskMayFly || current.landRequested) {
@@ -1134,13 +1238,279 @@ export class AppController {
       this.session.clearSubjectObservation();
     }
     // The cycle reset is synchronous; run now allocates a token for the new generation.
-    await this.run('起飞请求', (token: CancellationToken) => this.flight.takeoff(true, token));
+    const composition = this.autoComposition;
+    const eligible = automaticComposition && composition !== undefined && !this.nativeTasks.snapshot().prepared &&
+      this.groundDolly?.snapshot().active !== true && this.closeupSequence?.snapshot().active !== true;
+    const connectionEpoch = this.connectionEpoch;
+    const generation = this.flight.snapshot().generation;
+    const sessionId = eligible ? this.session.sessionId() : undefined;
+    const sessionGeneration = eligible ? this.session.snapshot().generation : undefined;
+    let acknowledged = false;
+    await this.run('起飞请求', async (token: CancellationToken) => {
+      const result = await this.flight.takeoff(true, token);
+      acknowledged = result.ok && !token.isCancelled();
+      return result;
+    });
+    if (eligible && acknowledged && connectionEpoch === this.connectionEpoch && this.session.sessionId() === sessionId &&
+      this.session.snapshot().generation === sessionGeneration && this.flight.snapshot().generation === generation) {
+      await this.composeHalfBody(true);
+    }
   }
+
+  async composeHalfBody(waitForTakeoffHover: boolean = false): Promise<OperationResult<string>> {
+    return this.runHalfBodyComposition(waitForTakeoffHover);
+  }
+
+  private async runHalfBodyComposition(waitForTakeoffHover: boolean,
+    checkSubjectOwner?: () => void): Promise<OperationResult<string>> {
+    checkSubjectOwner?.();
+    const composition = this.autoComposition;
+    const native = this.nativeTasks.snapshot();
+    const camera = this.camera?.snapshot();
+    const subjectTask = this.groundDolly?.snapshot();
+    const ownsComposition = checkSubjectOwner !== undefined && subjectTask?.stage === 'composing';
+    if (this.compositionWork !== undefined || this.busyValue || native.busy || native.prepared || native.activeOrUnknown ||
+      this.pendingAgentAction !== undefined || (subjectTask?.active === true && !ownsComposition) ||
+      this.closeupSequence?.snapshot().active === true || this.subjectSearch?.snapshot().active === true ||
+      camera?.operationActive === true || camera?.recordingRequested === true || this.isGimbalActionActive() ||
+      ((this.latestAgentRequestId?.length ?? 0) > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId)) {
+      return failure(ErrorLayer.TASK, 'COMPOSITION_CONTEXT_BUSY', '当前有其他操作或拍摄任务，请完成后再构图');
+    }
+    if (!waitForTakeoffHover) {
+      const state = this.session.snapshot();
+      const flight = this.flight.snapshot();
+      if ((state.telemetry.flightAgeMs ?? Infinity) <= 1000 &&
+        (state.telemetry.flight?.modeRaw === 26 || state.telemetry.subject?.tracking === true)) {
+        return failure(ErrorLayer.FLIGHT, 'COMPOSITION_TRACKING_ACTIVE', '请先结束当前跟踪，再在普通悬停时构图');
+      }
+      if (!flight.takeoffAcknowledged || !this.session.isReliableLinkFresh() || !this.isOrdinarySubjectHover(state, flight)) {
+        return failure(ErrorLayer.FLIGHT, 'COMPOSITION_HOVER_REQUIRED', '请先普通起飞并稳定悬停，再进行自动构图');
+      }
+    }
+    const sessionId = this.session.sessionId();
+    const sessionGeneration = this.session.snapshot().generation;
+    const flightGeneration = this.flight.snapshot().generation;
+    const controlGeneration = this.agentGeneration;
+    const check = (): void => {
+      checkSubjectOwner?.();
+      if (this.session.sessionId() !== sessionId || this.session.snapshot().generation !== sessionGeneration ||
+        this.flight.snapshot().generation !== flightGeneration || this.agentGeneration !== controlGeneration ||
+        !this.session.isReliableLinkFresh()) throw new Error('自动构图准备已取消或飞机状态已变化');
+    };
+    let result = failure<string>(ErrorLayer.TASK, 'COMPOSITION_UNAVAILABLE', '当前操作未结束，自动构图未开始');
+    this.compositionSelection = undefined;
+    const work = (async (): Promise<void> => {
+      try {
+        await this.waitForCompositionPeople(check);
+        check();
+      } catch (error) {
+        result = failure<string>(ErrorLayer.TASK, 'COMPOSITION_PEOPLE_UNCONFIRMED', asError(error).message);
+        this.recordResult('自动构图前寻人', result);
+        this.emit();
+        return;
+      }
+      await this.run<string>('半身自动构图', async (token: CancellationToken) => {
+        check();
+        result = await composition.compose(token, (validate: () => void) => this.restoreCompositionSubjectScan(token, validate), check);
+        return result;
+      }, true, false);
+    })();
+    this.compositionWork = work;
+    try { await work; return result; }
+    finally { if (this.compositionWork === work) this.compositionWork = undefined; }
+  }
+
+  private async waitForCompositionView(check: () => void, deadlineMs: number, afterMs: number = 0): Promise<SubjectBox[]> {
+    while (Date.now() < deadlineMs) {
+      check();
+      const state = this.session.snapshot();
+      const subject = state.telemetry.subject;
+      const observedAt = subject?.detectionAt ?? -1;
+      const now = Date.now();
+      const age = now - observedAt;
+      const preview = this.video.snapshot();
+      if (this.isOrdinarySubjectHover(state, this.flight.snapshot()) && this.compositionCameraIdle(state) &&
+        !this.busyValue && preview.state === 'live' && preview.stats.running && !preview.stats.waitingForKey &&
+        !preview.stats.recoveryPaused && now - preview.stats.lastRenderedAgeMs >= afterMs &&
+        preview.stats.lastRenderedAgeMs >= 0 && preview.stats.lastRenderedAgeMs <= 500 &&
+        subject !== undefined && (subject.candidates.length > 0 || subject.scanStateRaw === 1) &&
+        observedAt >= afterMs && age >= 0 && age <= 500) return subject.candidates;
+      await this.pollAutoSubjectScan();
+      await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
+    }
+    check();
+    throw new Error('未取得悬停后新鲜的画面和人体候选，未开始自动构图');
+  }
+
+  private async waitForCompositionPeople(check: () => void): Promise<void> {
+    this.compositionPresenceMessage = '正在确认画面里是否有人';
+    this.emit();
+    try {
+      const startedAt = Date.now();
+      if ((await this.waitForCompositionView(check, startedAt + 12000, startedAt)).length > 0) return;
+      check();
+      let settledAt = 0;
+      const search = new AutoSubjectSearch((): void => {
+        if (this.subjectSearch !== search) return;
+        const stage = search.snapshot().stage;
+        this.compositionPresenceMessage = stage === 'turning' ? '画面里没人，正在原地转向寻人' : '正在寻找能入画的人';
+        this.emit();
+      });
+      this.subjectSearch = search;
+      try {
+        await search.find({
+          isCurrent: (): boolean => { try { check(); return true; } catch (_) { return false; } },
+          settle: async (deadline: number): Promise<void> => { settledAt = await this.settleSubjectSearch(check, deadline); },
+          inspect: async (deadline: number): Promise<SubjectSearchResult> => {
+            const candidates = await this.waitForCompositionView(check, Math.min(deadline, Date.now() + 3500), settledAt);
+            return candidates.length > 0 ? { status: 'found', subjectId: candidates[0].id } : { status: 'not_found' };
+          },
+          turn: (seconds: number, deadline: number): Promise<void> => this.turnForSubjectSearch(seconds, check, deadline)
+        });
+      } finally {
+        if (this.subjectSearch === search) this.subjectSearch = undefined;
+      }
+    } finally {
+      this.compositionPresenceMessage = undefined;
+      this.emit();
+    }
+  }
+
+  private async prepareSubjectTaskComposition(checkSubjectOwner?: () => void): Promise<boolean> {
+    checkSubjectOwner?.();
+    const telemetry = this.session.snapshot().telemetry;
+    const subject = telemetry.subject;
+    const age = Date.now() - (subject?.detectionAt ?? -Infinity);
+    const freshEmpty = subject?.candidateCount === 0 && !subject.tracking && age >= 0 && age <= 500;
+    if (this.currentCompositionSelection()?.ready === true && !freshEmpty) return false;
+    if (telemetry.flight?.modeRaw === 26 || telemetry.subject?.tracking === true) {
+      this.ensureDollyHoverReady();
+      let release = failure<string>(ErrorLayer.TASK, 'COMPOSITION_TRACK_RELEASE', '当前操作未结束，尚未解除主体跟踪');
+      await this.run<string>('自动构图前解除跟踪', async (token: CancellationToken) => {
+        checkSubjectOwner?.();
+        const isCurrent = (): boolean => {
+          try { checkSubjectOwner?.(); return !token.isCancelled(); }
+          catch (_) { return false; }
+        };
+        release = await this.requestSubjectSelection(token, undefined, Date.now() + 4000, isCurrent);
+        return release;
+      }, true, false);
+      checkSubjectOwner?.();
+      agentResult(release);
+    }
+    const result = await this.runHalfBodyComposition(true, checkSubjectOwner);
+    checkSubjectOwner?.();
+    agentResult(result);
+    if (this.currentCompositionSelection()?.ready !== true) throw new Error('构图后的主体扫描尚未恢复，请稍后重试');
+    return true;
+  }
+
+  private currentCompositionSelection(): CompositionSelection | undefined {
+    const selection = this.compositionSelection;
+    if (selection !== undefined && this.session.snapshot().generation === selection.sessionGeneration &&
+      this.flight.snapshot().generation === selection.flightGeneration) return selection;
+    return undefined;
+  }
+
+  private completeCompositionScanIfReady(selection: CompositionSelection): boolean {
+    const state = this.session.snapshot();
+    const telemetry = state.telemetry;
+    const subject = telemetry.subject;
+    const now = Date.now();
+    const detectionAge = now - (subject?.detectionAt ?? -Infinity);
+    const preview = this.video.snapshot();
+    const stats = preview.stats;
+    const hoverAt = telemetry.flight?.observedAtMs ?? -1;
+    const scanAt = subject?.scanObservedAt ?? -1;
+    if (!this.isOrdinarySubjectHover(state, this.flight.snapshot()) || subject?.tracking !== false ||
+      hoverAt < selection.afterMs || !this.compositionCameraIdle(state) ||
+      telemetry.task?.phaseRaw !== 0 || telemetry.task.modeRaw !== 0 || telemetry.task.observedAtMs < selection.afterMs ||
+      (telemetry.camera?.observedAtMs ?? -1) < selection.afterMs ||
+      subject.scanStateRaw !== 1 || scanAt < selection.afterMs) return false;
+    // A detection pushed during the transition out of tracking can still contain only the old subject.
+    const sceneAfter = selection.scanReadyAt ?? Math.max(hoverAt, scanAt);
+    selection.scanReadyAt = sceneAfter;
+    if ((subject.detectionAt ?? -1) < sceneAfter || detectionAge < 0 || detectionAge > 500 ||
+      preview.state !== 'live' || !stats.running || stats.waitingForKey || stats.recoveryPaused ||
+      !Number.isSafeInteger(stats.decoderEpoch) || !Number.isFinite(stats.lastRenderedAgeMs) ||
+      stats.lastRenderedAgeMs < 0 || stats.lastRenderedAgeMs > 1000 || now - stats.lastRenderedAgeMs < sceneAfter ||
+      stats.renderedFrames <= (stats.decoderEpoch === selection.decoderEpoch ? selection.renderedFrames : 0)) return false;
+    this.hoverScanAttempted = true;
+    this.autoScanRequestedGeneration = selection.flightGeneration;
+    this.autoScanFailures = 0;
+    this.autoScanRetryAt = 0;
+    this.autoScanMessage = '主体扫描中，说出你想选谁';
+    selection.afterMs = sceneAfter;
+    selection.ready = true;
+    this.log(`构图后主体扫描已恢复：候选=${subject.candidates.map((box: SubjectBox) => box.id).join(',') || '无'}，` +
+      `候选时间=${subject.detectionAt}，解码轮次=${stats.decoderEpoch}`);
+    return true;
+  }
+
+  private compositionCameraIdle(state: DroneSessionSnapshot): boolean {
+    const camera = this.camera?.snapshot();
+    return (state.telemetry.cameraAgeMs ?? Infinity) <= 1000 && state.telemetry.camera?.recordingCandidate === false &&
+      camera?.recordingRequested !== true && camera?.operationActive !== true;
+  }
+
+  private async restoreCompositionSubjectScan(token: CancellationToken, checkComposition: () => void): Promise<void> {
+    checkComposition();
+    const state = this.session.snapshot();
+    const preview = this.video.snapshot();
+    const selection: CompositionSelection = { sessionGeneration: state.generation,
+      flightGeneration: this.flight.snapshot().generation, afterMs: Date.now() + 1, decoderEpoch: preview.stats.decoderEpoch,
+      renderedFrames: preview.stats.renderedFrames, ready: false };
+    this.compositionSelection = selection;
+    this.selectedSubjectId = undefined;
+    this.pointingAnchor = undefined;
+    const deadline = selection.afterMs + 9000;
+    const isCurrent = (): boolean => {
+      try { checkComposition(); } catch (_) { return false; }
+      return Date.now() < deadline && this.compositionCameraIdle(this.session.snapshot());
+    };
+    let hoverSince: number | undefined;
+    let scanRequested = false;
+    if (state.telemetry.flight?.modeRaw === 26 || state.telemetry.subject?.tracking === true) {
+      this.log('构图后主体扫描：正在解除构图跟踪');
+      const released = await this.requestSubjectSelection(token, undefined, deadline, isCurrent);
+      if (!released.ok) {
+        this.log(`构图后解除跟踪未确认：${released.error?.message ?? '未知原因'}`);
+        throw new Error('解除跟踪未确认，请点击「取消主体」后重试');
+      }
+    }
+    while (isCurrent()) {
+      const current = this.session.snapshot();
+      const subject = current.telemetry.subject;
+      if (this.completeCompositionScanIfReady(selection)) return;
+      if (this.isOrdinarySubjectHover(current, this.flight.snapshot()) && subject?.tracking === false &&
+        (current.telemetry.flight?.observedAtMs ?? -1) >= selection.afterMs) {
+        hoverSince = hoverSince ?? Date.now();
+        const scanObserved = subject.scanStateRaw === 1 && (subject.scanObservedAt ?? -1) >= selection.afterMs;
+        const knownStoppedScan = subject.scanStateRaw === 0 && (subject.scanObservedAt ?? -1) >= selection.afterMs;
+        const canScan = knownStoppedScan || subject.candidateCount !== undefined || current.telemetry.task?.modeRaw === 9;
+        if (!scanObserved && !scanRequested && canScan && Date.now() - hoverSince >= 600) {
+          scanRequested = true;
+          selection.afterMs = Date.now() + 1;
+          selection.scanReadyAt = undefined;
+          this.log('构图后主体扫描：已回到普通悬停，重新开启候选扫描');
+          agentResult(await this.requestHoverSubjectScan(token, true, deadline, isCurrent));
+        }
+      } else hoverSince = undefined;
+      await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
+    }
+    checkComposition();
+    const telemetry = this.session.snapshot().telemetry;
+    this.log(`构图后主体扫描未确认：模式=${telemetry.flight?.modeRaw ?? '未知'}，` +
+      `跟踪=${telemetry.subject?.tracking ?? '未知'}，扫描=${telemetry.subject?.scanStateRaw ?? '未知'}`);
+    throw new Error('主体扫描尚未恢复，请等待画面和候选更新后再试');
+  }
+
   async land(): Promise<void> {
     this.connectionEpoch++;
     const task = this.nativeTasks.snapshot();
     this.cancelOperations();
     await this.run('降落请求', async () => {
+      await this.stopAutoCompositionBeforeLanding();
       if (task.busy || task.prepared || task.activeOrUnknown) this.recordResult('停止原生任务', await this.nativeTasks.stop());
       return this.flight.land();
     }, false);
@@ -1149,10 +1519,17 @@ export class AppController {
     this.connectionEpoch++;
     const task = this.nativeTasks.snapshot(); this.cancelOperations();
     await this.run('停止/回中', async () => {
+      if (this.autoComposition?.snapshot().taskMayBeActive === true) return this.autoComposition.stopIfNeeded();
       if (task.busy || task.prepared || task.activeOrUnknown) return this.nativeTasks.stop();
       const result = await this.flight.centerSticks();
       return result.ok ? success('已回中') : failure<string>(ErrorLayer.COMMAND, 'CENTER_FAILED', result.error?.message ?? '回中失败');
     }, false);
+  }
+
+  private async stopAutoCompositionBeforeLanding(): Promise<void> {
+    if (this.autoComposition?.snapshot().taskMayBeActive === true) {
+      this.recordResult('停止自动构图', await this.autoComposition.stopIfNeeded(false));
+    }
   }
   async move(direction: MovementDirection, seconds: number): Promise<void> {
     await this.run(`移动 ${direction} ${seconds.toFixed(1)}s`, (token: CancellationToken) => this.flight.move(direction, seconds, token));
@@ -1168,9 +1545,9 @@ export class AppController {
     await this.run(`准备${this.taskLabel(kind)}`, (token: CancellationToken) => this.prepareNativeTask(kind, token));
   }
   private async prepareNativeTask(kind: NativeTaskKind, token: CancellationToken,
-    fromHover: boolean = false): Promise<OperationResult<boolean>> {
+    fromHover: boolean = false, reservation?: CancellationToken): Promise<OperationResult<boolean>> {
     const sessionId = this.session.sessionId();
-    const result = fromHover ? await this.nativeTasks.prepareHover(kind, this.nativeConfig, token) :
+    const result = fromHover ? await this.nativeTasks.prepareHover(kind, this.nativeConfig, token, reservation) :
       await this.nativeTasks.prepare(kind, this.nativeConfig, token);
     if (!result.ok && result.error?.code === 'NATIVE_PREPARE_FAILED' && !token.isCancelled() &&
       this.session.sessionId() === sessionId) {
@@ -1240,6 +1617,91 @@ export class AppController {
       return result;
     });
   }
+
+  async listDroneAlbum(token: CancellationToken): Promise<OperationResult<MediaEntry[]>> {
+    const session = this.droneAlbumSessionKey();
+    if (session.length === 0) {
+      return failure(ErrorLayer.NETWORK, 'ALBUM_NOT_CONNECTED', '连接无人机后即可浏览机身相册');
+    }
+    const listed = await this.media.listMedia(token, 6000, true);
+    if (token.isCancelled()) {
+      return failure(ErrorLayer.TASK, 'ALBUM_CANCELLED', '已取消读取无人机相册');
+    }
+    if (session !== this.droneAlbumSessionKey()) {
+      return failure(ErrorLayer.NETWORK, 'ALBUM_SESSION_CHANGED', '无人机连接已变化，请刷新相册');
+    }
+    if (!listed.ok || listed.data === undefined) {
+      if (listed.error?.code === 'MEDIA_BUSY') {
+        return failure(ErrorLayer.TASK, 'MEDIA_BUSY', '正在读取机身媒体，请稍后刷新');
+      }
+      if (listed.error?.code === 'LINK_NOT_FRESH') {
+        return failure(ErrorLayer.NETWORK, 'LINK_NOT_FRESH', '无人机连接不稳定，请重连后刷新');
+      }
+      return failure(ErrorLayer.TASK, 'ALBUM_LIST_FAILED', '读取无人机相册失败，请刷新重试');
+    }
+    this.droneAlbumSession = session;
+    this.droneAlbumEntries.clear();
+    listed.data.forEach((entry: MediaEntry) => this.droneAlbumEntries.set(entry.path, entry));
+    return listed;
+  }
+
+  async droneAlbumThumbnail(entry: MediaEntry, token: CancellationToken): Promise<OperationResult<string>> {
+    const selected = this.checkDroneAlbumEntry(entry, token);
+    if (!selected.ok || selected.data === undefined) return { ok: false, error: selected.error };
+    const session = this.droneAlbumSession;
+    const thumbnail = await this.media.thumbnailEntry(selected.data, token);
+    if (token.isCancelled() || session !== this.droneAlbumSessionKey()) {
+      return failure(ErrorLayer.TASK, 'ALBUM_CANCELLED', '相册预览已取消');
+    }
+    if (!thumbnail.ok || thumbnail.data === undefined) return { ok: false, error: thumbnail.error };
+    return success('data:image/jpeg;base64,' + new util.Base64Helper().encodeToStringSync(thumbnail.data));
+  }
+
+  async downloadDroneAlbumEntry(entry: MediaEntry, token: CancellationToken): Promise<OperationResult<MediaDownloadResult>> {
+    const selected = this.checkDroneAlbumEntry(entry, token);
+    if (!selected.ok || selected.data === undefined) return { ok: false, error: selected.error };
+    if (this.droneAlbumDownloadActive) {
+      return failure(ErrorLayer.TASK, 'ALBUM_DOWNLOAD_BUSY', '上一项下载正在结束，请稍后重试');
+    }
+    const session = this.droneAlbumSession;
+    this.droneAlbumDownloadActive = true;
+    try {
+      const result = await this.media.downloadEntry(selected.data, `${this.outputDirectory}/drone-album`, token);
+      if (token.isCancelled()) return failure(ErrorLayer.TASK, 'ALBUM_CANCELLED', '下载已取消');
+      if (session !== this.droneAlbumSessionKey()) {
+        return failure(ErrorLayer.NETWORK, 'ALBUM_SESSION_CHANGED', '无人机连接已变化，请刷新相册');
+      }
+      return result;
+    } finally {
+      this.droneAlbumDownloadActive = false;
+    }
+  }
+
+  async saveDroneAlbumEntry(context: common.UIAbilityContext, media: MediaDownloadResult): Promise<void> {
+    const kind: MediaKind = media.path.toLowerCase().endsWith('.mp4') ? 'video' : 'photo';
+    await this.gallerySaver.save(context, fileUri.getUriFromPath(media.path), kind);
+  }
+
+  private droneAlbumSessionKey(): string {
+    const session = this.session.snapshot();
+    return session.phase === 'ready' ? `${session.generation}/${this.session.sessionId()}` : '';
+  }
+
+  private checkDroneAlbumEntry(entry: MediaEntry, token: CancellationToken): OperationResult<MediaEntry> {
+    if (token.isCancelled()) return failure(ErrorLayer.TASK, 'ALBUM_CANCELLED', '相册操作已取消');
+    if (this.droneAlbumSession.length === 0 || this.droneAlbumSession !== this.droneAlbumSessionKey()) {
+      return failure(ErrorLayer.NETWORK, 'ALBUM_SESSION_CHANGED', '无人机连接已变化，请刷新相册');
+    }
+    const listed = this.droneAlbumEntries.get(entry.path);
+    if (listed === undefined || listed.size !== entry.size) {
+      return failure(ErrorLayer.TASK, 'ALBUM_ENTRY_MISSING', '素材已变化，请刷新相册');
+    }
+    if (!this.isMediaCameraIdle()) {
+      return failure(ErrorLayer.TASK, 'ALBUM_CAMERA_BUSY', '请等待拍摄任务结束、相机空闲后再取回素材');
+    }
+    return success(listed);
+  }
+
   async downloadLatest(kind: MediaKind): Promise<void> {
     await this.run(`下载最新${kind === 'photo' ? '照片' : '视频'}`, async (token: CancellationToken) => {
       return success(await this.downloadForPreview(kind, token));
@@ -1276,7 +1738,7 @@ export class AppController {
   }
 
   private async startNativeWithCapture(token: CancellationToken, selectedTarget?: number,
-    videoSequence?: number): Promise<OperationResult<string>> {
+    videoSequence?: number, reservation?: CancellationToken): Promise<OperationResult<string>> {
     if (videoSequence !== undefined) {
       const sequence = this.closeupSequence.snapshot();
       const kind = this.nativeTasks.snapshot().kind;
@@ -1298,7 +1760,7 @@ export class AppController {
       `配置=${JSON.stringify(preparing.config)}，飞行模式=${before.flight?.modeRaw ?? '无'}，` +
       `任务状态=${before.task?.payloadHex ?? '无'}，相机模式=${before.camera?.modeRaw ?? '无'}，` +
       `校时=${before.camera?.timeSynchronized ?? '无'}，录像状态=${before.camera?.recordStateRaw ?? '无'}`);
-    const result = await this.nativeTasks.start(true, token, selectedTarget);
+    const result = await this.nativeTasks.start(true, token, selectedTarget, reservation);
     const started = this.nativeTasks.snapshot();
     this.log(`原生任务启动结果：任务=${started.kind}，成功=${result.ok}，` +
       `startReply=${started.startReply ?? '无'}，启动时间=${started.startedAtMs ?? '无'}，` +
@@ -1350,10 +1812,14 @@ export class AppController {
     this.emit();
   }
 
-  private async downloadForPreview(kind: MediaKind, token: CancellationToken): Promise<string> {
+  private isMediaCameraIdle(): boolean {
     const telemetry = this.session.snapshot().telemetry;
-    if (this.nativeTasks.activeOrUnknown() || (telemetry.cameraAgeMs ?? Infinity) > 1000 ||
-      telemetry.camera?.recordingCandidate !== false) throw new Error('请等待拍摄任务结束、相机空闲后再取回素材');
+    return !this.nativeTasks.activeOrUnknown() && (telemetry.cameraAgeMs ?? Infinity) <= 1000 &&
+      telemetry.camera?.recordingCandidate === false;
+  }
+
+  private async downloadForPreview(kind: MediaKind, token: CancellationToken): Promise<string> {
+    if (!this.isMediaCameraIdle()) throw new Error('请等待拍摄任务结束、相机空闲后再取回素材');
     if (this.captureMedia.hasPending(kind)) {
       this.captureMedia.markReady(kind);
       return this.retrieveCapture(kind, token);
@@ -1550,6 +2016,7 @@ export class AppController {
   }
 
   cancelAgentAction(includeFlightWork: boolean = false): void {
+    this.cancelVisualCapture();
     if (!includeFlightWork && this.isGimbalActionActive()) {
       this.stopGimbal('取消云台动作'); return;
     }
@@ -1636,7 +2103,7 @@ export class AppController {
   }
 
   private async performAgentAction(observation: AgentObservation, command: AgentAction,
-    videoSequence?: number): Promise<AgentOutcome> {
+    videoSequence?: number, reservation?: CancellationToken): Promise<AgentOutcome> {
     this.ensureAgentObservation(observation, command);
     if (command.action === 'none') return { message: command.message ?? '请说一个明确的动作' };
     if (command.action === 'gimbal') return this.executeGimbalAction(command.direction as GimbalDirection, command.seconds as number);
@@ -1644,6 +2111,7 @@ export class AppController {
       this.stopGimbal('VLM停止云台'); return { message: '已停止云台续发' };
     }
     if (command.action === 'takeoff' || command.action === 'land') return this.performVoiceFlightAction(command.action);
+    if (command.action === 'compose_half_body') return { message: agentResult(await this.composeHalfBody()) };
     if (command.action === 'stop' || command.action === 'record_stop') {
       if (command.action === 'stop') await this.center();
       else await this.stopRecording();
@@ -1657,7 +2125,19 @@ export class AppController {
     await this.run<string>(agentActionLabel(command), async (token: CancellationToken) => {
       try {
         this.ensureAgentObservation(observation, command);
-        outcome = await this.requestAgentExecution(observation, command, token, videoSequence);
+        if (reservation !== undefined) {
+          const target = command.subjectId;
+          const prepared = this.nativeTasks.snapshot();
+          const kind = command.action === 'dolly_zoom' ? 'dolly' : command.action;
+          if (target === undefined || !prepared.prepared || prepared.kind !== kind || reservation.isCancelled()) {
+            throw new Error('本轮事件运镜准备已失效，请重新发起拍摄');
+          }
+          await this.waitAgentTaskTargetReady(target, observation, token);
+          this.log(`事件拍摄：沿用主体 #${target} 的实时跟踪，启动已准备的${agentActionLabel(command)}`);
+          outcome = { message: agentResult(await this.startNativeWithCapture(token, target, videoSequence, reservation)) };
+        } else {
+          outcome = await this.requestAgentExecution(observation, command, token, videoSequence);
+        }
         return success(outcome.message);
       } catch (error) {
         executionError = asError(error).message;
@@ -1671,6 +2151,7 @@ export class AppController {
   }
 
   async executeLocalFlightVoice(text: string): Promise<AgentOutcome | undefined> {
+    this.cancelVisualCapture();
     const gimbal = await this.executeGimbalVoice(text);
     if (gimbal !== undefined) return gimbal;
     const stop = parseDirectStopVoice(text);
@@ -1682,6 +2163,7 @@ export class AppController {
       this.agentFeedback = message; this.emit();
       return { message: message };
     }
+    if (parseDirectCompositionVoice(text)) return { message: agentResult(await this.composeHalfBody()) };
     const action = parseDirectFlightVoice(text);
     if (action !== undefined) this.retireInactiveFlightPresentation();
     return action === undefined ? undefined : this.performVoiceFlightAction(action);
@@ -1740,11 +2222,56 @@ export class AppController {
     finally { this.emit(); }
   }
 
-  async runCloudVoiceRequest(description: string): Promise<AgentOutcome> {
+  async runCloudVoiceRequest(description: string, pointingSample?: VoicePointingSample): Promise<AgentOutcome> {
+    this.cancelVisualCapture();
+    const normalized = normalizeDroneUtterance(description);
+    if (mayHaveVisualCaptureCondition(normalized)) {
+      return this.prepareVisualCapture(normalized);
+    }
+    const requestedPointingMode = spatialPointingMode(normalized);
+    const pointingMode = requestedPointingMode === 'implicit' && pointingSample === undefined ? undefined : requestedPointingMode;
+    const selection = this.currentCompositionSelection();
+    const compositionWork = this.compositionWork;
+    if (compositionWork !== undefined) {
+      const controlGeneration = this.agentGeneration;
+      const restoring = selection !== undefined && this.autoComposition.snapshot().stage === 'restoring_scan';
+      if (pointingMode === undefined) {
+        const independent = await this.classifyAlongsideWork(description, false);
+        if (independent !== undefined) return independent;
+      }
+      if (!restoring || selection === undefined) throw new Error('自动构图正在进行，请稍后再发起拍摄');
+      await compositionWork;
+      if (selection !== this.currentCompositionSelection() || controlGeneration !== this.agentGeneration) {
+        throw new Error('飞机状态已变化，请重新发起拍摄');
+      }
+      if (selection.ready && pointingMode !== undefined &&
+        (pointingSample === undefined || pointingSample.frame.capturedAtMs < selection.afterMs)) {
+        throw new Error('主体扫描已恢复，请重新指向并说一次');
+      }
+    }
+    const waitingForCompositionScan = selection !== undefined && !selection.ready && !this.completeCompositionScanIfReady(selection);
+    if (pointingMode !== undefined) {
+      if (waitingForCompositionScan) throw new Error('构图后的主体扫描尚未就绪，请稍后再指向');
+      if (this.currentCompositionSelection()?.ready !== true) {
+        if (this.groundDolly.snapshot().active) throw new Error('请先完成当前主体任务，再开始构图和指向');
+        const controlGeneration = this.agentGeneration;
+        const sessionGeneration = this.session.snapshot().generation;
+        const flightGeneration = this.flight.snapshot().generation;
+        await this.prepareSubjectTaskComposition((): void => {
+          if (this.agentGeneration !== controlGeneration || this.groundDolly.snapshot().active ||
+            this.session.snapshot().generation !== sessionGeneration || this.flight.snapshot().generation !== flightGeneration) {
+            throw new Error('指向取景已取消或飞机状态已变化');
+          }
+        });
+        throw new Error('自动构图已完成，请对着新画面重新指向并说一次');
+      }
+      const pointing = await this.runPointingVoiceRequest(normalized, pointingMode, pointingSample);
+      if (pointing !== undefined) return pointing;
+    }
     if (this.busyValue || this.pendingAgentAction !== undefined || this.subjectSearch?.snapshot().active === true ||
       this.groundDolly?.snapshot().active === true || this.closeupSequence?.snapshot().active === true ||
       ((this.latestAgentRequestId?.length ?? 0) > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId)) {
-      const independent = await this.classifyAlongsideWork(description);
+      const independent = await this.classifyAlongsideWork(description, !waitingForCompositionScan);
       if (independent !== undefined) return independent;
     }
     await this.interruptSubjectSearchForControl();
@@ -1752,14 +2279,15 @@ export class AppController {
     // The recognised wording is the only evidence that can separate a mis-heard name
     // from a model mistake, so both the raw and the normalised text are recorded.
     this.log(`语音识别=${description}`);
-    const normalized = normalizeDroneUtterance(description);
     if (normalized !== description) {
       this.log(`语音已规整=${normalized}`);
       description = normalized;
     }
     // Intent classification can use an already available image, but must not wait
     // for subject scanning. Only an authorized shoot enters subject preparation.
-    const observation = await this.captureAgentObservation(false);
+    const observation = waitingForCompositionScan ?
+      await this.captureAgentObservation(false, undefined, undefined, undefined, true, false) :
+      await this.captureAgentObservation(false);
     try {
       const telemetry = this.session.snapshot().telemetry;
       const grounded = observation.context.flightStateFresh && !observation.context.airborne &&
@@ -1771,6 +2299,9 @@ export class AppController {
       this.log(`云端意图阶段=${observation.purpose ?? '普通动作'}，地面停桨=${grounded}，` +
         `空中=${observation.context.airborne}，飞行状态新鲜=${observation.context.flightStateFresh}，候选=${observation.frame?.candidates.length ?? 0}`);
       const response = await this.requestCloudAgentAction(observation, description);
+      if (response.command?.action === 'compose_half_body' && !description.includes('构图')) {
+        throw new Error('请明确说明需要自动构图');
+      }
       if (response.command?.referenceLabel !== undefined) {
         // Freeze the roster label for the whole scan; later frames must reuse it verbatim
         // and may not re-derive it from new wording or a different visible person.
@@ -1803,6 +2334,7 @@ export class AppController {
         throw new Error('拍摄流程进行中，请确认主体，或取消、降落后重试');
       }
       if (response.command !== undefined && actionNeedsSubjectSelection(response.command)) {
+        if (waitingForCompositionScan) throw new Error('构图后的主体扫描尚未就绪，请稍后再发起拍摄');
         this.ensureAgentObservation(observation, response.command);
         if (this.closeupSequence?.snapshot().active === true) throw new Error('飞行任务正在执行，请等待结束或先停止任务');
         this.finishAgentObservation(observation.requestId);
@@ -1812,13 +2344,638 @@ export class AppController {
     } finally { this.finishAgentObservation(observation.requestId); }
   }
 
-  private async classifyAlongsideWork(description: string): Promise<AgentOutcome | undefined> {
+  configureVisualCaptureRelay(url: string, token: string): void {
+    const config: VisualCaptureRelay = { url: url.trim(), token: token.trim() };
+    if (this.visualCaptureRelay?.url === config.url && this.visualCaptureRelay?.token === config.token) return;
+    this.cancelVisualCapture();
+    this.visualCaptureRelay = config;
+  }
+
+  configureMossObservation(enabled: boolean, apiKey: string): void {
+    const key = apiKey.trim();
+    if (this.mossDirect === enabled && this.mossObservationKey === key) return;
+    this.cancelVisualCapture();
+    this.stopFrameObservation();
+    this.mossDirect = enabled;
+    this.mossObservationKey = key;
+    this.emit();
+  }
+
+  private observationSnapshot(): VlxFlowSnapshot {
+    return this.mossDirect ? this.mossObservation.snapshot() : this.vlxFlow.snapshot();
+  }
+
+  async startFrameObservation(instruction: string): Promise<void> {
+    if (this.visualCaptureSession !== undefined || ['running', 'connecting'].includes(this.observationSnapshot().phase)) {
+      throw new Error('已有画面观察在运行，请先停止');
+    }
+    if (!this.mossDirect) {
+      const relay = this.visualCaptureRelay;
+      if (relay === undefined) throw new Error('请先填写 VLX-Flow 中转地址');
+      await this.vlxFlow.start(relay.url, relay.token, instruction);
+    } else {
+      if (this.video.snapshot().state !== 'live') throw new Error('请先连接无人机并打开实时画面');
+      const update = (): void => this.emit();
+      await this.mossObservation.start(this.requireMossObservationKey(), instruction, () => this.captureMossFrame(), {
+        onVideoInput: update, onVideoState: update, onCloudReadState: update, onEvent: update, onClosed: update
+      });
+    }
+    this.emit();
+  }
+
+  stopFrameObservation(): void {
+    if (this.mossDirect) this.mossObservation.stop();
+    else this.vlxFlow.stop();
+    this.emit();
+  }
+
+  private requireMossObservationKey(): string {
+    const key = this.mossObservationKey;
+    if (key.length === 0 || /\s/.test(key)) throw new Error('请先在画面观察中填写有效的 MOSS API Key');
+    return key;
+  }
+
+  private async captureMossFrame(): Promise<MossFrame | undefined> {
+    if (this.vlmFramePending || this.video.snapshot().state !== 'live') return undefined;
+    try {
+      const now = Date.now();
+      const frame = await this.captureVlmFrame(now + 900, now, undefined, false, true, undefined, true);
+      return { bytes: frame.jpeg, capturedAtMs: frame.capturedAtMs };
+    } catch (_) {
+      return undefined; // The observation client skips unavailable frames without queuing.
+    }
+  }
+
+  cancelVisualCapture(): void {
+    const event = this.visualCaptureSession;
+    if (event === undefined) return;
+    this.finishVisualCapture(event, '已取消事件拍摄');
+    this.groundDolly.cancel();
+  }
+
+  private setVisualCaptureStatus(phase: VisualCapturePhase, message: string): void {
+    const observationInstruction = this.visualCaptureSession?.intent.observationInstruction;
+    const previous = this.visualCaptureStatus;
+    if (previous?.phase === phase && previous.message === message &&
+      previous.observationInstruction === observationInstruction) return;
+    this.visualCaptureStatus = { phase, message, observationInstruction };
+    this.emit();
+  }
+
+  private async prepareVisualCapture(description: string): Promise<AgentOutcome> {
+    const mossKey = this.mossDirect ? this.requireMossObservationKey() : undefined;
+    const relay = this.visualCaptureRelay;
+    if (mossKey === undefined &&
+      (relay === undefined || !/^wss?:\/\/[^\s/?#@]+(?:[/?][^\s#]*)?$/.test(relay.url) || /[\r\n]/.test(relay.token))) {
+      throw new Error('请先在设置中填写 VLX-Flow 中转地址和令牌');
+    }
+    this.ensureVisualCapturePreparationReady();
+    if (this.latestAgentRequestId.length > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId) {
+      throw new Error('请先完成当前操作，再设置事件拍摄');
+    }
+    const observation = await this.captureAgentObservation(false, undefined, undefined, undefined, true, false);
+    observation.purpose = 'visual_capture_intent';
+    let event: VisualCaptureSession | undefined;
+    try {
+      const response = await this.requestCloudAgentAction(observation, description);
+      const intent = response.visualCapture;
+      const command = response.command;
+      if (intent === undefined || command === undefined || command.action === 'none') {
+        throw new Error(command?.message ?? '请明确要等待的可见动作、拍摄主体和运镜');
+      }
+      observation.purpose = observation.context.airborne ? 'shoot_intent' : 'ground_dolly_intent';
+      this.ensureAgentObservation(observation, command);
+      if ((this.mossDirect ? this.mossObservationKey : undefined) !== mossKey ||
+        (mossKey === undefined && this.visualCaptureRelay !== relay) || this.latestAgentRequestId !== observation.requestId) {
+        throw new Error('事件拍摄配置或请求已变化，请重新发起');
+      }
+      this.ensureVisualCapturePreparationReady();
+      const telemetry = this.session.snapshot().telemetry;
+      if (!observation.context.flightStateFresh || (telemetry.flightAgeMs ?? Infinity) > 1000 ||
+        telemetry.flight?.airborne !== observation.context.airborne ||
+        (telemetry.cameraAgeMs ?? Infinity) > 1000 || telemetry.camera?.recordingCandidate !== false ||
+        (!observation.context.airborne && telemetry.flight?.motorsOn !== false)) {
+        throw new Error('飞机和相机状态尚未就绪，未开始事件拍摄');
+      }
+      event = { intent: intent, relay: relay, mossKey: mossKey };
+      this.visualCaptureSession = event;
+      this.log(`事件拍摄：已识别条件口令，触发主体=${intent.actor}，动作=${command.action}`);
+      this.setVisualCaptureStatus('preparing', '已识别事件拍摄，确认主体后将连接云端观察');
+      this.finishAgentObservation(observation.requestId);
+      return await this.beginSubjectTask(intent.captureDescription, command, observation, event);
+    } catch (error) {
+      if (event !== undefined) this.finishVisualCapture(event, asError(error).message);
+      throw asError(error);
+    } finally { this.finishAgentObservation(observation.requestId); }
+  }
+
+  private ensureVisualCapturePreparationReady(): void {
+    if (['running', 'connecting'].includes(this.observationSnapshot().phase)) throw new Error('请先停止当前画面观察');
+    if (!this.videoSessionEnabled || !this.session.isReliableLinkFresh()) throw new Error('请先连接无人机并恢复实时画面');
+    if (this.busyValue || this.groundDolly.snapshot().active || this.nativeTasks.activeOrUnknown() ||
+      this.compositionWork !== undefined || this.subjectSearch?.snapshot().active === true ||
+      this.closeupSequence.snapshot().active || this.pendingAgentAction !== undefined) {
+      throw new Error('请先完成当前操作，再设置事件拍摄');
+    }
+  }
+
+  private async prepareVisualCaptureMotion(event: VisualCaptureSession, command: AgentAction,
+    checkOwner: () => void): Promise<void> {
+    checkOwner();
+    const kind = command.action === 'dolly_zoom' ? 'dolly' : command.action;
+    if (kind !== 'dolly' && kind !== 'circle' && kind !== 'follow') throw new Error('事件运镜类型不受支持');
+    const reservation = this.flight.newCancellationToken();
+    event.preparation = reservation;
+    let result = failure<boolean>(ErrorLayer.TASK, 'EVENT_PREPARE_BUSY', '当前操作未结束，事件运镜未准备');
+    await this.run<boolean>('事件拍摄：选人前准备运镜参数', async (token: CancellationToken) => {
+      const check = (): void => {
+        checkOwner();
+        if (event !== this.visualCaptureSession || token.isCancelled() || reservation.isCancelled()) {
+          throw new Error('本轮事件运镜准备已取消');
+        }
+      };
+      try {
+        check();
+        const telemetry = this.session.snapshot().telemetry;
+        if (telemetry.flight?.modeRaw === 26 || telemetry.subject?.tracking === true) {
+          agentResult(await this.requestSubjectSelection(token));
+          await this.waitForReleasedHover(check);
+        }
+        check();
+        if (kind === 'dolly') this.applyAgentDollySettings(command, true);
+        if (kind === 'circle') this.nativeConfig = { radiusMeters: command.radiusMeters ?? 2,
+          framing: this.nativeConfig.framing, zoom: this.nativeConfig.zoom, retreat: this.nativeConfig.retreat };
+        result = await this.prepareNativeTask(kind, token, true, reservation);
+        check();
+        if (result.ok) {
+          const task = this.session.snapshot().telemetry.task;
+          if (task?.modeRaw === 9 && [0, 5].includes(task.phaseRaw)) agentResult(await this.requestHoverSubjectScan(token, true));
+          check();
+        }
+      } catch (error) {
+        result = failure<boolean>(ErrorLayer.TASK, 'EVENT_PREPARE_FAILED', asError(error).message);
+      }
+      return result;
+    }, true, false);
+    checkOwner();
+    agentResult(result);
+  }
+
+  private waitForVisualCapture(event: VisualCaptureSession, command: AgentAction, isCurrent: () => boolean): Promise<void> {
+    const subjectId = command.subjectId;
+    if (this.visualCaptureSession !== event || !isCurrent() || subjectId === undefined) {
+      return Promise.reject(new Error('已确认的事件拍摄主体失效'));
+    }
+    if (['running', 'connecting'].includes(this.observationSnapshot().phase)) {
+      return Promise.reject(new Error('画面观察已被其他会话占用'));
+    }
+    return new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+      const wait: VisualCaptureWait = { subjectId: subjectId, isCurrent: isCurrent,
+        deadlineMs: Date.now() + VISUAL_CAPTURE_WAIT_MS, resolve: resolve, reject: reject,
+        liveInput: false, videoState: 'starting', cloudReadState: 'waiting', cloudHasRead: false };
+      event.wait = wait;
+      this.setVisualCaptureStatus('waiting', '正在连接画面观察，保留已确认的主体');
+      wait.timer = setInterval((): void => {
+        if (!isCurrent() || Date.now() >= wait.deadlineMs) {
+          const timeout = wait.cloudReadState === 'reading' ? '等待动作超时，事件拍摄已结束' :
+            '等待云端取流确认超时，事件拍摄已结束';
+          this.finishVisualCapture(event, !isCurrent() ? '飞机状态已变化，事件拍摄已取消' : timeout);
+        } else if (wait.liveInput) {
+          this.showVisualCaptureWait(event, wait);
+        }
+      }, 250);
+      const listener: VlxFlowObservationListener = {
+        onVideoInput: (acceptFrames: boolean): void => {
+          if (this.visualCaptureSession !== event) return;
+          if (!acceptFrames) {
+            this.finishVisualCapture(event, '事件拍摄需要中转接入本次无人机实时图传');
+            return;
+          }
+          wait.liveInput = true;
+          this.showVisualCaptureWait(event, wait);
+        },
+        onVideoState: (state: VlxFlowVideoState): void => {
+          if (this.visualCaptureSession !== event || wait.videoState === state) return;
+          wait.videoState = state;
+          wait.liveSinceMs = state === 'live' ? Date.now() : undefined;
+          this.logVisualCaptureUpload(state);
+          this.showVisualCaptureWait(event, wait);
+        },
+        onCloudReadState: (state: VlxFlowCloudReadState): void => {
+          if (this.visualCaptureSession !== event || event.wait !== wait || wait.cloudReadState === state) return;
+          wait.cloudReadState = state;
+          if (state === 'reading') wait.cloudHasRead = true;
+          this.logVisualCaptureUpload(state === 'reading' ? 'cloud_reading' : 'cloud_waiting');
+          this.showVisualCaptureWait(event, wait);
+        },
+        onEvent: (report: VlxFlowEvent): void => { this.acceptVisualCaptureReport(event, wait, report); },
+        onClosed: (reason: string): void => {
+          if (this.visualCaptureSession !== event) return;
+          this.logVisualCaptureUpload('closed');
+          this.finishVisualCapture(event, reason);
+        }
+      };
+      this.startVisualCaptureObservation(event, listener).then((): void => {
+        const observation = this.observationSnapshot();
+        if (observation.phase === 'error') this.finishVisualCapture(event, observation.label);
+      }, (error: Error): void => this.finishVisualCapture(event, error.message));
+    });
+  }
+
+  private startVisualCaptureObservation(event: VisualCaptureSession, listener: VlxFlowObservationListener): Promise<void> {
+    const instruction = event.intent.observationInstruction;
+    if (event.mossKey !== undefined) {
+      return this.mossObservation.start(event.mossKey, instruction, () => this.captureMossFrame(), listener);
+    }
+    const relay = event.relay;
+    if (relay === undefined) return Promise.reject(new Error('中转配置已失效'));
+    return this.vlxFlow.start(relay.url, relay.token, instruction, listener);
+  }
+
+  private logVisualCaptureUpload(state: string): void {
+    if (this.mossDirect) {
+      const observation = this.mossObservation.snapshot();
+      this.log(`事件拍摄 MOSS：状态=${state}，已接纳帧=${observation.sentFrames}，跳过帧=${observation.droppedFrames}`);
+      return;
+    }
+    const relay = this.vlxFlow.snapshot();
+    const upload = this.vlxFlow.uploadSnapshot?.();
+    this.log(`事件拍摄中转：状态=${state}，已发帧=${relay.sentFrames}，丢帧=${relay.droppedFrames}，` +
+      `最后发送时间=${upload?.lastSentAtMs ?? '无'}，发送耗时=${upload?.lastSendDurationMs ?? '无'}，` +
+      `发包数=${upload?.sendBatches ?? 0}，最大合批=${upload?.maxBatchFrames ?? 0}，` +
+      `队列峰值=${upload?.maxQueueDepth ?? 0}，最长等待=${upload?.maxQueueWaitMs ?? 0}ms，` +
+      `最长发送=${upload?.maxSendDurationMs ?? 0}ms，` +
+      `请求关键帧=${upload?.keyframeRequests ?? 0}，最近恢复原因=${upload?.lastRecoveryReason ?? '无'}`);
+  }
+
+  private canTriggerVisualCapture(wait: VisualCaptureWait): boolean {
+    if (!wait.liveInput || wait.videoState !== 'live' || !wait.isCurrent() || Date.now() >= wait.deadlineMs) return false;
+    const preview = this.video.snapshot();
+    if (preview.state !== 'live' || preview.stats.waitingForKey || preview.stats.recoveryPaused) return false;
+    const subject = this.session.snapshot().telemetry.subject;
+    const trackingAge = Date.now() - (subject?.trackingAt ?? 0);
+    if (trackedSubjectId(subject) !== wait.subjectId || trackingAge < 0 || trackingAge > 500) return false;
+    try { this.ensureDollyHoverReady(); return true; }
+    catch (_) { return false; }
+  }
+
+  private showVisualCaptureWait(event: VisualCaptureSession, wait: VisualCaptureWait): void {
+    if (wait.videoState === 'recovering') {
+      this.setVisualCaptureStatus('waiting', event.mossKey === undefined ? '正在恢复中转画面' : '正在恢复 MOSS 画面观察');
+      return;
+    }
+    if (wait.videoState === 'starting') {
+      this.setVisualCaptureStatus('waiting', event.mossKey === undefined ? '正在准备中转画面' : '正在等待 MOSS 处理画面');
+      return;
+    }
+    if (wait.cloudReadState !== 'reading') {
+      this.setVisualCaptureStatus('waiting', wait.cloudHasRead ?
+        '取流已中断，正在等待云端重新取流' : '中转画面已就绪，正在等待云端取流');
+      return;
+    }
+    this.setVisualCaptureStatus('waiting', this.canTriggerVisualCapture(wait) ?
+      `${event.mossKey === undefined ? '云端已开始取流' : 'MOSS 已开始观察'}，请做动作：${event.intent.condition}` :
+      '等待恢复已确认主体的跟踪和实时画面');
+  }
+
+  private acceptVisualCaptureReport(event: VisualCaptureSession, wait: VisualCaptureWait, report: VlxFlowEvent): void {
+    if (this.visualCaptureSession !== event || event.wait !== wait || this.observationSnapshot().sentFrames === 0 ||
+      (report.type !== 'text' && report.type !== 'alert') || !this.canTriggerVisualCapture(wait)) return;
+    const now = Date.now();
+    const age = now - report.receivedAtMs;
+    if (wait.liveSinceMs === undefined || !Number.isSafeInteger(report.receivedAtMs) || report.receivedAtMs < wait.liveSinceMs ||
+      age < 0 || age > VISUAL_CAPTURE_REPORT_MAX_AGE_MS) return;
+    if (report.text.trim() !== VISUAL_CAPTURE_HIT_TEXT) return;
+    if (event.intent.actor === 'subject' && !isUnambiguousVisualCaptureSubject(
+      this.session.snapshot().telemetry.subject, wait.subjectId, now)) return;
+    this.log(`事件拍摄：${event.mossKey === undefined ? 'VLX-Flow' : 'MOSS'} 回报命中，触发主体=${event.intent.actor}，已确认主体=#${wait.subjectId}`);
+    this.finishVisualCapture(event);
+  }
+
+  private finishVisualCapture(event: VisualCaptureSession, error?: string): void {
+    if (this.visualCaptureSession !== event) return;
+    this.visualCaptureSession = undefined;
+    if (error !== undefined && event.preparation !== undefined) this.nativeTasks.discardPreparation(event.preparation);
+    const wait = event.wait;
+    if (wait !== undefined) {
+      if (wait.timer !== undefined) clearInterval(wait.timer);
+      if (event.mossKey === undefined) this.vlxFlow.stop();
+      else this.mossObservation.stop();
+      if (error === undefined) wait.resolve();
+      else wait.reject(new Error(error));
+    }
+    this.setVisualCaptureStatus(error === undefined ? 'triggered' : 'stopped', error ?? '动作已确认，已触发本轮拍摄');
+    if (error === undefined) event.triggerStatus = this.visualCaptureStatus;
+  }
+
+  private async runPointingVoiceRequest(description: string, mode: SpatialPointingMode,
+    sample?: VoicePointingSample): Promise<AgentOutcome | undefined> {
+    this.ensureDollyHoverReady();
+    const existing = this.groundDolly.snapshot();
+    if ((existing.active && !(existing.stage === 'confirm' && existing.previewOnly)) ||
+      this.pendingAgentAction !== undefined || this.subjectSearch?.snapshot().active === true ||
+      this.closeupSequence?.snapshot().active === true ||
+      (this.latestAgentRequestId.length > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId)) {
+      throw new Error('当前拍摄请求仍在进行，请先完成或取消，再使用手势选人');
+    }
+    const preview = this.video.snapshot();
+    const decoderEpoch = preview.stats.decoderEpoch;
+    if (preview.stats.waitingForKey || decoderEpoch === undefined || !Number.isSafeInteger(decoderEpoch)) {
+      throw new Error('实时画面尚未稳定，请保持指向再说一次');
+    }
+    if (existing.previewOnly && mode !== 'implicit') this.groundDolly.cancel();
+    const state = this.session.snapshot();
+    const sessionGeneration = state.generation;
+    const observation = await this.captureAgentObservation(false, undefined, undefined, undefined, true, false);
+    const isCurrent = (): boolean => observation.requestId === this.latestAgentRequestId &&
+      observation.sessionId === this.session.sessionId() && observation.controlGeneration === this.agentGeneration &&
+      observation.flightGeneration === this.flight.snapshot().generation &&
+      sessionGeneration === this.session.snapshot().generation &&
+      this.session.isReliableLinkFresh();
+    const checkRequest = (): void => {
+      if (!isCurrent()) throw new Error('取景或飞机状态已变化，请重新指向并说一次');
+    };
+    const check = (): void => {
+      checkRequest();
+      if (this.video.snapshot().stats.decoderEpoch !== decoderEpoch) throw new Error('取景状态已变化，请重新指向并说一次');
+    };
+    try {
+      const compositionAfter = this.currentCompositionSelection()?.afterMs;
+      let alternate: VlmFrame | undefined;
+      if (sample !== undefined && sample.sessionGeneration === sessionGeneration &&
+        sample.flightGeneration === observation.flightGeneration && sample.controlGeneration === observation.controlGeneration &&
+        sample.decoderEpoch === decoderEpoch) {
+        const usable = (frame?: VlmFrame): boolean => {
+          const frameAge = Date.now() - (frame?.capturedAtMs ?? -Infinity);
+          return frame !== undefined && frameAge >= 0 && frameAge <= POINTING_FRAME_WINDOW_MS + 500 &&
+            frame.sessionId === observation.sessionId && (compositionAfter === undefined ||
+              (frame.capturedAtMs >= compositionAfter &&
+                (frame.candidates.length === 0 || frame.candidatesObservedAtMs >= compositionAfter)));
+        };
+        if (usable(sample.frame)) observation.frame = sample.frame;
+        if (usable(sample.alternateFrame)) {
+          if (observation.frame === undefined) observation.frame = sample.alternateFrame;
+          else if (sample.alternateFrame?.capturedAtMs !== observation.frame.capturedAtMs) alternate = sample.alternateFrame;
+        }
+      }
+      if (mode === 'implicit' && observation.frame === undefined) return undefined;
+      observation.purpose = 'shoot_intent';
+      observation.spatialPointing = true;
+      observation.pointingMode = mode;
+      const tracked = state.telemetry.subject;
+      const trackingAge = Date.now() - (tracked?.trackingAt ?? -Infinity);
+      const previous = observation.context.currentSubjectId;
+      if (mode !== 'deictic' || previous === undefined || previous !== this.selectedSubjectId ||
+        trackingAge < 0 || trackingAge > 500 || observation.frame?.currentSubjectId !== previous) {
+        observation.context.currentSubjectId = undefined;
+      }
+      check();
+      this.log(`指向解析：方式=${mode}，语音=${description}，候选=${observation.frame?.candidates.length ?? 0}，` +
+        `取帧年龄=${observation.frame === undefined ? '无' : Date.now() - observation.frame.capturedAtMs}`);
+      const response = await this.requestCloudAgentAction(observation, description);
+      this.logPointingEvidence('语音帧', response);
+      const command = response.command as AgentAction;
+      this.ensureAgentObservation(observation, command);
+      check();
+      this.ensureDollyHoverReady();
+      if (mode === 'implicit' && !actionNeedsSubjectSelection(command)) return undefined;
+      if (command.action === 'none') return { message: command.message ?? '没有确认要拍摄的动作，请再说一次' };
+      if (command.referenceLabel !== undefined || !actionNeedsSubjectSelection(command)) {
+        throw new Error('手势选人需要明确的主体拍摄动作，请再说一次');
+      }
+      const intent = this.subjectTaskIntent(command, observation);
+      let frame = observation.frame;
+      let proposalEpoch = decoderEpoch;
+      let turnedView: PointingTurnView | undefined;
+      let targeting = response;
+      let selectedId = response.pointingSource === 'gesture' || (mode === 'deictic' &&
+        response.pointingSource === 'current' && command.subjectId === observation.context.currentSubjectId &&
+        command.subjectId === trackedSubjectId(this.session.snapshot().telemetry.subject)) ?
+        command.subjectId : undefined;
+      const needsPointingFrame = response.pointingSource === 'gesture' ||
+        (mode === 'explicit' && (frame === undefined || frame.candidates.length === 0));
+
+      if (selectedId === undefined && response.pointingOutside === undefined) {
+        const retryFrame = alternate ?? (needsPointingFrame ? await this.recoverPointingFrame(check) : undefined);
+        if (retryFrame !== undefined) {
+          observation.frame = retryFrame;
+          try {
+            const retry = await this.requestCloudAgentAction(observation, description, Date.now() + 7000);
+            check();
+            this.logPointingEvidence(alternate === undefined ? '补扫帧' : '备用语音帧', retry);
+            // Only a frame captured during the request can authorize a turn. A later scan can recover an onscreen ID.
+            if (retry.pointingSource === 'gesture' && retry.command?.action === intent.action &&
+              (retry.command.subjectId !== undefined || (alternate !== undefined &&
+                (mode === 'implicit' || retry.pointingOutside !== undefined || retry.pointingProjection === 'end_on')))) {
+              targeting = retry; selectedId = retry.command.subjectId; frame = retryFrame;
+            }
+          } catch (error) {
+            check(); this.log(`手势候选复核未完成：${asError(error).message}`);
+          } finally { observation.frame = frame; }
+        }
+      }
+      if (mode === 'implicit') {
+        if (targeting.pointingSource !== 'gesture') return undefined;
+        if (existing.previewOnly) this.groundDolly.cancel();
+      }
+      const outside = targeting.pointingOutside;
+      if (selectedId === undefined && targeting.pointingSource === 'gesture' && outside !== undefined &&
+        frame !== undefined && frame.jpeg.byteLength > 0 && Date.now() - frame.capturedAtMs >= 0 &&
+        Date.now() - frame.capturedAtMs <= 9000) {
+        if (this.captureMedia.hasPending('video')) throw new Error('上一轮录像仍在处理中，请等待取回后再寻人');
+        const side = outside === 'either' ? (Math.random() < 0.5 ? 'left' : 'right') : outside;
+        const direction: SearchTurnDirection = side === 'left' ? 'turn_left' : 'turn_right';
+        if (outside === 'either') this.log(`画外指向寻人：左右不明确，本轮选择向${side === 'left' ? '左' : '右'}`);
+        turnedView = await this.findPointingTurnView(frame, direction, checkRequest, check);
+        checkRequest();
+        frame = turnedView.frame;
+        proposalEpoch = turnedView.decoderEpoch;
+        if (this.video.snapshot().stats.decoderEpoch !== proposalEpoch) throw new Error('取景状态已变化，请重新指向并说一次');
+        if (targeting.pointingHasAppearance === true && hasSpokenPointingAppearance(description)) {
+          const fresh = await this.captureAgentObservation(false, undefined, undefined, undefined, true, false);
+          try {
+            if (fresh.sessionId !== observation.sessionId || fresh.flightGeneration !== observation.flightGeneration ||
+              fresh.controlGeneration !== observation.controlGeneration || this.session.snapshot().generation !== sessionGeneration) {
+              throw new Error('寻人期间飞机状态已变化，请重新发起');
+            }
+            fresh.purpose = 'shoot_intent'; fresh.frame = frame; fresh.appearanceAfterPointing = true;
+            this.finishAgentObservation(fresh.requestId);
+            return await this.startGroundDolly(description, intent, fresh, 'hover', command, undefined, direction);
+          } finally { this.finishAgentObservation(fresh.requestId); }
+        }
+        selectedId = targeting.pointingActor !== 'unboxed' && turnedView.initialIds.size > 0 &&
+          turnedView.candidates.length === 1 ? turnedView.candidates[0].id : undefined;
+      }
+      const suggested = frame !== undefined && Date.now() - frame.capturedAtMs <= 9000 ?
+        frame.candidates.find((box: SubjectBox): boolean => box.id === selectedId) : undefined;
+      const candidates = freshSubjectCandidates(this.session.snapshot().telemetry.subject, this.video.snapshot(), Date.now());
+      const needsManualPick = turnedView !== undefined && newPointingCandidates(turnedView.initialIds, candidates).length !== 1;
+      this.pointingAnchor = suggested === undefined || needsManualPick ? undefined : matchingPointingCandidate(suggested, candidates);
+      this.log(`指向解析：来源=${targeting.pointingSource ?? 'ambiguous'}，推荐=${selectedId ?? '不明确'}，` +
+        `当前待确认=${this.pointingAnchor?.id ?? '手动点选'}`);
+      const result = await this.startGroundDolly(description, intent, observation,
+        'hover', undefined, proposalEpoch);
+      if (selectedId === undefined && targeting.pointingProjection === 'end_on') {
+        result.message = candidates.length === 0 ? '暂未检测到可选主体，手势的左右方向不明确，请重新指向' :
+          '请在画面中点选目标，或重新指向。手势的左右方向不明确';
+      } else if (candidates.length === 0) {
+        result.message = '暂未检测到可选主体，请保持指向，用「我指的那个人」重新描述拍摄要求';
+      } else if (turnedView !== undefined && this.pointingAnchor === undefined) {
+        result.message = '请在画面中点选你想拍的人，再确认';
+      }
+      return result;
+    } finally {
+      if (observation.requestId === this.latestAgentRequestId && (this.agentFeedback === POINTING_RECOVERY_MESSAGE ||
+        this.agentFeedback.startsWith(POINTING_SEARCH_MESSAGE))) {
+        this.agentFeedback = ''; this.emit();
+      }
+      this.finishAgentObservation(observation.requestId);
+    }
+  }
+
+  private logPointingEvidence(round: string, response: AgentResponse): void {
+    this.log(`指向判定：取帧=${round}，来源=${response.pointingSource ?? 'ambiguous'}，` +
+      `指向者=${response.pointingActor ?? '未确认'}，投影=${response.pointingProjection ?? '未确认'}，` +
+      `目标=${response.command?.subjectId ?? '无'}，画外方向=${response.pointingOutside ?? '无'}`);
+  }
+
+  private async findPointingTurnView(initial: VlmFrame, direction: SearchTurnDirection,
+    check: () => void, checkInitialView: () => void): Promise<PointingTurnView> {
+    const initialIds = new Set<number>(initial.candidates.map((box: SubjectBox): number => box.id));
+    let turned = false;
+    let settledAt = 0;
+    let found: PointingTurnView | undefined;
+    const side = direction === 'turn_left' ? '左' : '右';
+    const search = new AutoSubjectSearch((): void => {
+      const progress = search.snapshot();
+      if (this.subjectSearch !== search || !progress.active) return;
+      this.agentFeedback = `${POINTING_SEARCH_MESSAGE}，向${side}转…`;
+      this.log(`画外指向寻人：方向=${side}，阶段=${progress.stage}，自转次数=${progress.turns}`);
+      this.emit();
+    });
+    this.subjectSearch = search;
+    await search.find({
+      isCurrent: (): boolean => { try { check(); return true; } catch (_) { return false; } },
+      settle: async (deadline: number): Promise<void> => { settledAt = await this.settleSubjectSearch(check, deadline); },
+      turn: async (seconds: number, deadline: number): Promise<void> => {
+        if (!turned) {
+          checkInitialView();
+          if (Date.now() - initial.capturedAtMs > 9000) throw new Error('原指向画面已过期，请重新指向');
+          const before = freshSubjectCandidates(this.session.snapshot().telemetry.subject, this.video.snapshot(), Date.now());
+          for (const candidate of before) initialIds.add(candidate.id);
+        }
+        await this.turnForSubjectSearch(seconds, check, deadline, direction, true);
+        turned = true;
+      },
+      inspect: async (deadline: number): Promise<SubjectSearchResult> => {
+        if (!turned) return { status: 'not_found' };
+        const view = await this.readPointingTurnView(initialIds, settledAt, check, deadline);
+        if (view.candidates.length === 0) return { status: 'not_found' };
+        found = view;
+        // This ID only stops the shared search loop. The full set determines whether to suggest or require a tap.
+        return { status: 'found', subjectId: view.candidates[0].id };
+      }
+    });
+    check();
+    if (found === undefined) throw new Error('未取得转向后的新候选，请重新指向');
+    return found;
+  }
+
+  private async readPointingTurnView(initialIds: Set<number>, settledAt: number, check: () => void,
+    deadline: number): Promise<PointingTurnView> {
+    const pictureDeadline = Math.min(deadline, Date.now() + SEARCH_PICTURE_WAIT_MS);
+    while (Date.now() < pictureDeadline) {
+      this.ensureSubjectSearchCurrent(check, deadline, false, true);
+      const decoderEpoch = this.video.snapshot().stats.decoderEpoch;
+      try {
+        const frame = await this.captureVlmFrame(pictureDeadline, settledAt,
+          (): void => this.ensureSubjectSearchCurrent(check, deadline, false, true));
+        check();
+        if (decoderEpoch === undefined || this.video.snapshot().stats.decoderEpoch !== decoderEpoch ||
+          searchPictureNeedsRecovery(this.video.snapshot())) {
+          throw new SubjectSearchFrameUnavailable('decoder_changed', '转向后的画面已变化');
+        }
+        const verifyBy = Math.min(pictureDeadline, Date.now() + 500);
+        while (Date.now() < verifyBy) {
+          this.ensureSubjectSearchCurrent(check, deadline, false, true);
+          const preview = this.video.snapshot();
+          if (preview.stats.decoderEpoch !== decoderEpoch || searchPictureNeedsRecovery(preview)) {
+            throw new SubjectSearchFrameUnavailable('decoder_changed', '复核新候选时画面已变化');
+          }
+          const subject = this.session.snapshot().telemetry.subject;
+          const age = Date.now() - (subject?.detectionAt ?? -Infinity);
+          if ((subject?.detectionAt ?? -1) > frame.candidatesObservedAtMs && age >= 0 && age <= 500) {
+            const current = freshSubjectCandidates(subject, preview, Date.now());
+            const candidates = stableNewPointingCandidates(initialIds, frame.candidates, current);
+            return { frame: frame, initialIds: initialIds, candidates: candidates, decoderEpoch: decoderEpoch };
+          }
+          await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
+        }
+        throw new SubjectSearchFrameUnavailable('candidate_unmatched', '未收到新的候选回报用于复核');
+      } catch (error) {
+        if (!(error instanceof SubjectSearchFrameUnavailable)) throw error as Error;
+        this.log(`画外指向寻人：等待新帧，原因=${error.reason}`);
+        await this.waitForSubjectSearchPicture(check, pictureDeadline, true);
+        settledAt = await this.settleSubjectSearch(check, pictureDeadline);
+      }
+    }
+    throw new Error('未取得转向后的有效画面，寻人已停止');
+  }
+
+  private async recoverPointingFrame(check: () => void): Promise<VlmFrame | undefined> {
+    check(); this.ensureDollyHoverReady();
+    this.agentFeedback = POINTING_RECOVERY_MESSAGE; this.emit();
+    const deadline = Date.now() + 8500;
+    let minimum = Date.now();
+    const state = this.session.snapshot();
+    const flight = this.flight.snapshot();
+    const subject = state.telemetry.subject;
+    if (this.isOrdinarySubjectHover(state, flight) && subject?.tracking !== true && subject?.scanStateRaw === 0) {
+      let scanStarted = false;
+      await this.run<string>('手势候选扫描', async (token: CancellationToken) => {
+        const valid = (): boolean => {
+          try { check(); } catch (_) { return false; }
+          const current = this.session.snapshot();
+          return !token.isCancelled() && this.isOrdinarySubjectHover(current, this.flight.snapshot()) &&
+            current.telemetry.subject?.tracking !== true && (current.telemetry.cameraAgeMs ?? Infinity) <= 1000 &&
+            current.telemetry.camera?.recordingCandidate === false && !this.camera.snapshot().recordingRequested &&
+            this.speech?.isListeningOnce() !== true;
+        };
+        const result = await this.requestHoverSubjectScan(token, true, deadline, valid);
+        scanStarted = result.ok && valid();
+        if (scanStarted) this.autoScanRequestedGeneration = flight.generation;
+        return result;
+      });
+      check();
+      if (!scanStarted) { this.log('手势候选恢复：飞机未确认开启本轮扫描'); return undefined; }
+      minimum = Math.max(minimum, this.session.snapshot().telemetry.subject?.scanObservedAt ?? minimum);
+    }
+    let reason = '没有新鲜候选';
+    while (Date.now() < deadline) {
+      check();
+      const current = this.session.snapshot().telemetry;
+      if (!this.busyValue && !this.vlmFramePending && (current.subject?.detectionAt ?? -1) >= minimum &&
+        freshSubjectCandidates(current.subject, this.video.snapshot(), Date.now()).length > 0) {
+        try {
+          const frame = await this.captureVlmFrame(Math.min(deadline, Date.now() + 850), minimum, check);
+          check();
+          if (frame.candidates.length > 0 && frame.candidatesObservedAtMs >= minimum) return frame;
+          reason = '新帧与本轮候选未配对';
+        } catch (error) { reason = asError(error).message; check(); }
+      }
+      await new Promise<void>((resolve: () => void) => setTimeout(resolve, 100));
+    }
+    this.log(`手势候选恢复：${reason}`);
+    return undefined;
+  }
+
+  private async classifyAlongsideWork(description: string, includeImage: boolean = true): Promise<AgentOutcome | undefined> {
     if (this.controlIntentOwner !== undefined) throw new Error('已有独立云台意图请求正在处理');
     // Do not compete with a search/cloud request for its image or owner. When
     // only a confirmation is pending, retain normal visual retargeting input.
     const visualRequestActive = this.subjectSearch?.snapshot().active === true ||
       ((this.latestAgentRequestId?.length ?? 0) > 0 && this.latestAgentRequestId !== this.acceptedAgentRequestId);
-    const observation = await this.captureAgentObservation(false, undefined, undefined, undefined, false, !visualRequestActive);
+    const observation = await this.captureAgentObservation(false, undefined, undefined, undefined, false, includeImage && !visualRequestActive);
     if (this.controlIntentOwner !== undefined) throw new Error('已有独立云台意图请求正在处理');
     observation.purpose = observation.context.flightStateFresh && !observation.context.airborne &&
       this.session.snapshot().telemetry.flight?.motorsOn === false ? 'ground_dolly_intent' : 'shoot_intent';
@@ -1832,6 +2989,7 @@ export class AppController {
       validateAgentResponse(response, observation, this.session.sessionId(), this.flight.snapshot().generation, Date.now());
       const command = response.command as AgentAction;
       this.ensureAgentObservation(observation, command);
+      if (command.action === 'compose_half_body') throw new Error('当前有其他操作或拍摄任务，请完成后再构图');
       if (['gimbal', 'gimbal_stop', 'none', 'stop', 'land', 'record_stop'].includes(command.action)) {
         return this.performAgentAction(observation, command);
       }
@@ -1848,7 +3006,7 @@ export class AppController {
   }
 
   private async beginSubjectTask(description: string, command: AgentAction,
-    observation: AgentObservation): Promise<AgentOutcome> {
+    observation: AgentObservation, visualCapture?: VisualCaptureSession): Promise<AgentOutcome> {
     const pending = this.groundDolly.snapshot();
     if (pending.active) {
       if (command.action !== 'select_subject' || !['confirm', 'plan'].includes(pending.stage) || pending.plan === undefined) {
@@ -1870,6 +3028,11 @@ export class AppController {
       throw new Error('本次主体任务请求已被新请求替代，未开始任务');
     }
     this.ensureAgentObservation(observation, command);
+    return this.startGroundDolly(description, this.subjectTaskIntent(command, observation), observation,
+      grounded ? 'ground' : 'hover', grounded ? undefined : command, undefined, 'turn_left', visualCapture);
+  }
+
+  private subjectTaskIntent(command: AgentAction, observation: AgentObservation): AgentAction {
     const intent: AgentAction = { action: command.action };
     if (command.referenceLabel !== undefined) intent.referenceLabel = command.referenceLabel;
     if (command.action === 'dolly_zoom') {
@@ -1879,8 +3042,7 @@ export class AppController {
       if (command.recipe !== undefined) intent.recipe = command.recipe;
     }
     if (command.action === 'circle') intent.radiusMeters = command.radiusMeters ?? observation.context.radiusMeters;
-    return this.startGroundDolly(description, intent, observation, grounded ? 'ground' : 'hover',
-      grounded ? undefined : command);
+    return intent;
   }
 
   private retargetSubjectTask(original: AgentAction, selection: AgentAction): AgentAction {
@@ -2074,7 +3236,8 @@ export class AppController {
     throw new Error('寻人转向后未确认稳定的新鲜画面，已停止搜索');
   }
 
-  private async turnForSubjectSearch(seconds: number, check: () => void, deadlineMs: number): Promise<void> {
+  private async turnForSubjectSearch(seconds: number, check: () => void, deadlineMs: number,
+    direction: SearchTurnDirection = 'turn_left', requireFreshPicture: boolean = false): Promise<void> {
     this.ensureSubjectSearchCurrent(check, deadlineMs);
     const token = this.flight.newCancellationToken(); this.subjectSearchToken = token;
     try {
@@ -2098,10 +3261,14 @@ export class AppController {
       if (state.telemetry.task?.modeRaw === 9 || state.telemetry.subject?.scanStateRaw !== 1) {
         agentResult(await this.requestHoverSubjectScan(token, true, deadlineMs));
       }
+      if (requireFreshPicture) await this.waitForSubjectSearchPicture(check, deadlineMs);
       this.ensureSubjectSearchCurrent(check, deadlineMs, true);
       if (token.isCancelled() || Date.now() + seconds * 1000 >= deadlineMs) throw new Error('自动寻人已取消或达到总时限');
-      const moved = await this.flight.move('turn_left', seconds, token, (): boolean => {
-        try { this.ensureSubjectSearchCurrent(check, deadlineMs, true); return !token.isCancelled(); }
+      const moved = await this.flight.move(direction, seconds, token, (): boolean => {
+        try {
+          this.ensureSubjectSearchCurrent(check, deadlineMs, true);
+          return !token.isCancelled() && (!requireFreshPicture || !searchPictureNeedsRecovery(this.video.snapshot()));
+        }
         catch (_) { return false; }
       });
       if (!moved.ok && ['MOVEMENT_CONTEXT_CHANGED', 'MOVEMENT_LINK_LOST'].includes(moved.error?.code ?? '')) {
@@ -2136,11 +3303,11 @@ export class AppController {
       check();
       const report = await this.faceProbe.run({ rgba: rgba, width: frame.width, height: frame.height },
         frame.candidates);
+      check();
       if (!report.ok) {
         this.log(`端侧比对不可用，回落云端：${report.message}`);
         return undefined;
       }
-      check();
       const pick = pickReferenceMatch(report.candidates);
       const detail = report.candidates.map((item: ProbeCandidateResult): string =>
         `#${item.id}=${item.similarity.toFixed(3)}(${item.faceWidth}x${item.faceHeight}px)`).join(' ');
@@ -2158,7 +3325,7 @@ export class AppController {
   }
 
   private async findSubjectForTask(text: string, ground: AgentObservation, entry: 'ground' | 'hover',
-    inferred: AgentAction | undefined, check: () => void): Promise<AgentAction> {
+    inferred: AgentAction | undefined, check: () => void, direction: SearchTurnDirection): Promise<AgentAction | undefined> {
     let selectedObservation: AgentObservation | undefined;
     let firstView = true;
     let settledAt = Date.now();
@@ -2177,7 +3344,8 @@ export class AppController {
     const id = await search.find({
       isCurrent: (): boolean => { try { check(); return true; } catch (_) { return false; } },
       settle: async (deadline: number): Promise<void> => { settledAt = await this.settleSubjectSearch(check, deadline); },
-      turn: (seconds: number, deadline: number): Promise<void> => this.turnForSubjectSearch(seconds, check, deadline),
+      turn: (seconds: number, deadline: number): Promise<void> =>
+        this.turnForSubjectSearch(seconds, check, deadline, direction, ground.appearanceAfterPointing === true),
       inspect: async (deadline: number): Promise<SubjectSearchResult> => {
         let pictureDeadline: number | undefined;
         while (true) {
@@ -2215,10 +3383,12 @@ export class AppController {
           if (frame.candidates.length === 0) return { status: 'not_found' };
           observation.purpose = 'subject_selection';
           observation.referenceLabel = ground.referenceLabel;
+          if (ground.appearanceAfterPointing === true) observation.appearanceAfterPointing = true;
           let selected: AgentAction;
           // A frozen roster label resolves on device first. Undefined means the local path
           // is unavailable and the cloud selection below stays exactly as it was.
           const localPick = await this.selectByReference(frame, ground, check);
+          check();
           if (localPick !== undefined && localPick.status === 'not_found') return { status: 'not_found' };
           if (localPick !== undefined && (localPick.status === 'ambiguous' || localPick.subjectId === undefined)) {
             return { status: 'ambiguous', message: localPick.message };
@@ -2257,6 +3427,7 @@ export class AppController {
       }
     });
     check(); this.ensureDollyHoverReady();
+    if (id === undefined) return undefined;
     const observation = selectedObservation;
     const latest = this.session.snapshot().telemetry.subject;
     const detectionAge = Date.now() - (latest?.detectionAt ?? -Infinity);
@@ -2275,12 +3446,14 @@ export class AppController {
   }
 
   private async startGroundDolly(description: string, intent: AgentAction, ground: AgentObservation,
-    entry: 'ground' | 'hover' = 'ground', inferred?: AgentAction): Promise<AgentOutcome> {
+    entry: 'ground' | 'hover' = 'ground', inferred?: AgentAction, pointingDecoderEpoch?: number,
+    direction: SearchTurnDirection = 'turn_left', visualCapture?: VisualCaptureSession): Promise<AgentOutcome> {
+    const pointing = pointingDecoderEpoch !== undefined;
     if (entry === 'hover') {
-      this.ensureDollyHoverReady(true);
+      this.ensureDollyHoverReady(!pointing);
       if (this.captureMedia.hasPending('video')) throw new Error('上一轮录像仍在处理中，请等待取回后再拍摄');
       const observedTarget = ground.frame === undefined ? ground.context.currentSubjectId : ground.frame.currentSubjectId;
-      if (trackedSubjectId(this.session.snapshot().telemetry.subject) !== observedTarget) {
+      if (!pointing && trackedSubjectId(this.session.snapshot().telemetry.subject) !== observedTarget) {
         throw new Error('当前锁定已变化，请重新说一次拍摄要求');
       }
       if (this.flight.snapshot().nativeTaskMayFly) {
@@ -2296,7 +3469,7 @@ export class AppController {
         this.ensureDollyHoverReady();
       }
       if (ground.requestId !== this.latestAgentRequestId) throw new Error('本次拍摄请求已被新请求替代，未开始拍摄');
-      this.ensureAgentObservation(ground, inferred ?? intent);
+      if (!pointing) this.ensureAgentObservation(ground, inferred ?? intent);
     }
     if (['dolly_zoom', 'follow', 'circle', 'record_start'].includes(intent.action)) this.retireCloseup();
     this.log(`拍摄准备入口=${entry === 'hover' ? '空中悬停' : '地面起飞'}，` +
@@ -2306,24 +3479,40 @@ export class AppController {
     const controlGeneration = ground.controlGeneration;
     let flightGeneration = ground.flightGeneration;
     let tookOff = entry === 'hover';
+    let pointingConfirmed = false;
+    const sessionGeneration = this.session.snapshot().generation;
     const isCurrent = (): boolean => {
       const flight = this.flight.snapshot();
+      const state = this.session.snapshot();
       return this.session.sessionId() === sessionId && this.agentGeneration === controlGeneration &&
-        flight.generation === flightGeneration && this.session.snapshot().phase === 'ready' &&
+        flight.generation === flightGeneration && state.phase === 'ready' &&
+        (!pointing || (state.generation === sessionGeneration &&
+          (pointingConfirmed || this.video.snapshot().stats.decoderEpoch === pointingDecoderEpoch))) &&
         this.session.isReliableLinkFresh() && (!tookOff || (!flight.landRequested && !flight.landSent));
     };
     const check = (): void => { if (!isCurrent()) throw new Error('拍摄流程已取消或飞机状态已变化'); };
+    let selectionInference = inferred;
+    const manualSelectionPrompt = visualCapture === undefined ? undefined : VISUAL_CAPTURE_MANUAL_SUBJECT_PROMPT;
     const port: SubjectTaskPort = {
       isCurrent: isCurrent,
+      manualSelectionPrompt: manualSelectionPrompt,
       takeoff: async (): Promise<void> => {
         check();
-        await this.performVoiceFlightAction('takeoff');
+        await this.performVoiceFlightAction('takeoff', false);
         // takeoffConfirmed may allocate a new flight generation after an earlier landing.
         if (this.session.sessionId() !== sessionId || this.agentGeneration !== controlGeneration) {
           throw new Error('起飞期间拍摄流程已取消');
         }
         flightGeneration = this.flight.snapshot().generation; tookOff = true;
         check();
+      },
+      prepareComposition: async (checkOwner: () => void): Promise<void> => {
+        const composed = await this.prepareSubjectTaskComposition(checkOwner);
+        const afterMs = this.currentCompositionSelection()?.afterMs;
+        if (composed || (afterMs !== undefined && ground.frame !== undefined && ground.frame.capturedAtMs < afterMs)) {
+          selectionInference = undefined;
+        }
+        if (visualCapture !== undefined) await this.prepareVisualCaptureMotion(visualCapture, intent, checkOwner);
       },
       waitForCandidates: async (): Promise<void> => {
         const deadline = Date.now() + 30000;
@@ -2351,19 +3540,22 @@ export class AppController {
           if (!this.busyValue && (this.isOrdinarySubjectHover(state, this.flight.snapshot()) || trackedHover) &&
             state.telemetry.task?.phaseRaw === 0 && state.telemetry.task.modeRaw === 0 &&
             subject !== undefined &&
-            detectionAge >= 0 && detectionAge <= 500 && this.video.snapshot().state === 'live') return;
+            detectionAge >= 0 && detectionAge <= 500 && this.video.snapshot().state === 'live' &&
+            (visualCapture === undefined || freshSubjectCandidates(subject, this.video.snapshot(), Date.now()).length > 0)) return;
           await this.pollAutoSubjectScan();
           await new Promise<void>((resolve: () => void) => setTimeout(resolve, 100));
         }
         throw new Error('悬停扫描未找到候选主体，未开始拍摄；请调整站位后重试或降落');
       },
-      select: async (text: string, settings: AgentAction): Promise<AgentAction> => {
-        return this.findSubjectForTask(text, ground, entry, inferred, check);
+      select: async (text: string, settings: AgentAction): Promise<AgentAction | undefined> => {
+        if (visualCapture !== undefined) return undefined;
+        return this.findSubjectForTask(text, ground, entry, selectionInference, check, direction);
       },
       shoot: async (command: AgentAction): Promise<AgentOutcome> => {
         check();
         const beforePreview = this.video.snapshot();
-        const observation = await this.captureAgentObservation();
+        const observation = visualCapture === undefined ? await this.captureAgentObservation() :
+          await this.captureAgentObservation(false, undefined, undefined, undefined, true, false);
         try {
           check();
           const afterPreview = this.video.snapshot();
@@ -2371,24 +3563,65 @@ export class AppController {
             afterPreview.stats?.decoderEpoch !== beforePreview.stats?.decoderEpoch) {
             throw new Error('实时画面在主体确认后发生变化，请重新确认主体');
           }
-          if (entry === 'hover') this.ensureDollyHoverReady();
+          if (entry === 'hover' || visualCapture !== undefined) this.ensureDollyHoverReady();
           const subject = this.session.snapshot().telemetry.subject;
           const trackingAge = Date.now() - (subject?.trackingAt ?? 0);
-          if (observation.frame?.currentSubjectId !== command.subjectId || trackedSubjectId(subject) !== command.subjectId ||
+          const observedTarget = visualCapture === undefined ? observation.frame?.currentSubjectId : observation.context.currentSubjectId;
+          if (observedTarget !== command.subjectId || trackedSubjectId(subject) !== command.subjectId ||
             trackingAge < 0 || trackingAge > 500) {
             throw new Error('已确认的主体跟踪发生变化，请重新选人后拍摄');
           }
-          // Execute only after the user confirmed the subject and then accepted the flight plan, using a fresh observation.
-          return command.recipe === 'dolly_circle' ? await this.runCloseupSequence(observation, command) :
-            await this.performAgentAction(observation, command);
+          if (visualCapture !== undefined) {
+            if (visualCapture.preparation === undefined) throw new Error('本轮事件运镜尚未准备');
+            observation.confirmedSubjectId = command.subjectId;
+          }
+          return command.recipe === 'dolly_circle' ? await this.runCloseupSequence(observation, command, visualCapture?.preparation) :
+            await this.performAgentAction(observation, command, undefined, visualCapture?.preparation);
         } finally { this.finishAgentObservation(observation.requestId); }
       }
     };
-    try { return await this.groundDolly.start(description, intent, port, entry); }
+    if (visualCapture !== undefined) {
+      port.awaitTrigger = (command: AgentAction, isCurrent: () => boolean): Promise<void> =>
+        this.waitForVisualCapture(visualCapture, command, isCurrent);
+    }
+    try {
+      if (pointing) {
+        port.confirmSelection = async (id: number, isConfirmationCurrent: () => boolean): Promise<void> => {
+          await this.lockPointingSubject(id, isConfirmationCurrent);
+          pointingConfirmed = true;
+        };
+        return this.groundDolly.startProposal(intent, port, this.pointingAnchor?.id);
+      }
+      return await this.groundDolly.start(description, intent, port, entry);
+    }
     catch (error) {
       this.log(`拍摄准备失败：${asError(error).message}`);
       throw asError(error);
     }
+  }
+
+  private async lockPointingSubject(id: number, isCurrent: () => boolean): Promise<void> {
+    this.ensureDollyHoverReady();
+    const anchor = this.pointingAnchor;
+    const subject = this.session.snapshot().telemetry.subject;
+    if (!isCurrent() || anchor === undefined || anchor.id !== id ||
+      matchingPointingCandidate(anchor, freshSubjectCandidates(subject, this.video.snapshot(), Date.now())) === undefined) {
+      throw new Error('推荐主体的画面已变化，请重新点击当前候选人');
+    }
+    const trackingAge = Date.now() - (subject?.trackingAt ?? -Infinity);
+    if (trackedSubjectId(subject) === id && trackingAge >= 0 && trackingAge <= 500) {
+      this.selectedSubjectId = id;
+      this.log(`手势主体确认 #${id}：复用已有跟踪`);
+      return;
+    }
+    let selectionError = '当前操作尚未结束，未锁定手势主体';
+    await this.run<string>(`确认手势主体 #${id}`, async (token: CancellationToken) => {
+      const selected = await this.requestSubjectSelection(token, id, undefined, isCurrent);
+      selectionError = selected.ok ? '' : selected.error?.message ?? '飞机未确认手势主体锁定';
+      return selected;
+    });
+    if (!isCurrent()) throw new Error('手势主体确认已取消或画面已变化');
+    if (selectionError.length > 0) throw new Error(selectionError);
   }
 
   logManualSubjectTap(message: string): void {
@@ -2398,6 +3631,7 @@ export class AppController {
   async refreshSubjectTaskCandidates(context: ManualSubjectContext): Promise<AgentOutcome> {
     const confirmation = this.groundDolly.snapshot();
     if (confirmation.stage !== 'confirm') throw new Error('请在主体确认界面刷新候选');
+    if (confirmation.previewOnly) throw new Error('请让目标进入实时画面后点击，或重新指向并说一次');
     this.ensureDollyHoverReady();
     const displayedAge = Date.now() - context.detectionAtMs;
     if (!Number.isSafeInteger(context.detectionAtMs) || displayedAge < 0 || displayedAge > 500 ||
@@ -2530,6 +3764,13 @@ export class AppController {
     try {
       const result = await this.groundDolly.reselectSubject(pick.subjectId, async (isCurrent: () => boolean): Promise<void> => {
         const valid = (): boolean => isCurrent() && contextCurrent();
+        if (confirmation.previewOnly) {
+          const candidate = freshSubjectCandidates(this.session.snapshot().telemetry.subject, this.video.snapshot(), Date.now())
+            .find((box: SubjectBox): boolean => box.id === pick.subjectId);
+          if (!valid() || candidate === undefined) throw new Error('点选主体已变化，请点击当前画面中的人');
+          this.pointingAnchor = candidate;
+          return;
+        }
         let selectionError = '当前操作尚未结束，未更换主体';
         await this.run<string>(`手动更换主体 #${pick.subjectId}`, async (token: CancellationToken) => {
           if (!valid()) return failure<string>(ErrorLayer.TASK, 'SUBJECT_CANCELLED', '主体改选已取消或画面已变化');
@@ -2553,7 +3794,21 @@ export class AppController {
   }
 
   async confirmSubjectTask(): Promise<AgentOutcome> {
-    try { return await this.groundDolly.confirm(); }
+    try {
+      const event = this.visualCaptureSession;
+      const outcome = await this.groundDolly.confirm(event !== undefined);
+      if (event !== undefined && this.visualCaptureSession === event && this.groundDolly.snapshot().stage === 'plan') {
+        this.executeSubjectPlan().catch((error: Error) => {
+          if (event.preparation !== undefined) this.nativeTasks.discardPreparation(event.preparation);
+          this.finishVisualCapture(event, error.message);
+          if (event.triggerStatus !== undefined && this.visualCaptureStatus === event.triggerStatus) {
+            this.setVisualCaptureStatus('stopped', error.message);
+          }
+        });
+        return { message: '主体已确认，正在连接云端观察' };
+      }
+      return outcome;
+    }
     catch (error) {
       this.agentFeedback = asError(error).message;
       this.log(`主体任务确认失败：${this.agentFeedback}`); this.emit(); throw asError(error);
@@ -2563,7 +3818,7 @@ export class AppController {
   async confirmGroundDolly(): Promise<AgentOutcome> { return this.confirmSubjectTask(); }
   async executeGroundDolly(): Promise<AgentOutcome> { return this.executeSubjectPlan(); }
 
-  private async runCloseupSequence(first: AgentObservation, command: AgentAction): Promise<AgentOutcome> {
+  private async runCloseupSequence(first: AgentObservation, command: AgentAction, reservation?: CancellationToken): Promise<AgentOutcome> {
     const target = command.subjectId;
     if (target === undefined) throw new Error('特写组合需要先确认拍摄主体');
     const previousStart = this.nativeTasks.snapshot().startedAtMs;
@@ -2583,7 +3838,8 @@ export class AppController {
       const subject = this.session.snapshot().telemetry.subject;
       const age = Date.now() - (subject?.trackingAt ?? 0);
       if (!gate()) throw new Error('特写组合拍摄已取消或飞机状态已变化');
-      if (observation.frame?.currentSubjectId !== target || trackedSubjectId(subject) !== target || age < 0 || age > 500) {
+      if ((observation.frame?.currentSubjectId ?? observation.confirmedSubjectId) !== target ||
+        trackedSubjectId(subject) !== target || age < 0 || age > 500) {
         throw new Error('原拍摄主体跟踪已丢失或变化，未启动后续运镜');
       }
     };
@@ -2597,7 +3853,7 @@ export class AppController {
           this.closeupMedia.begin(first.sessionId, first.flightGeneration);
           startAttempted = true;
           await this.performAgentAction(first, { action: 'dolly_zoom', subjectId: target,
-            framing: command.framing, zoom: command.zoom, retreat: command.retreat }, videoSequence);
+            framing: command.framing, zoom: command.zoom, retreat: command.retreat }, videoSequence, reservation);
         } finally { this.finishAgentObservation(first.requestId); }
       },
       finishDolly: async (gate: () => boolean): Promise<void> => {
@@ -2952,7 +4208,7 @@ export class AppController {
     return response;
   }
 
-  private async performVoiceFlightAction(action: DirectFlightAction): Promise<AgentOutcome> {
+  private async performVoiceFlightAction(action: DirectFlightAction, automaticComposition: boolean = true): Promise<AgentOutcome> {
     if (action === 'takeoff') {
       if (this.busyValue) throw new Error('当前操作正在执行，未排队起飞');
       const state = this.session.snapshot();
@@ -2964,7 +4220,7 @@ export class AppController {
       if (telemetry.flight.airborne !== false || telemetry.flight.motorsOn !== false) {
         throw new Error('飞机尚未处于落地停桨状态，未重复发送起飞请求');
       }
-      await this.takeoffConfirmed();
+      await this.takeoffConfirmed(automaticComposition);
     } else await this.land();
     if (this.lastErrorValue.length > 0) throw new Error(this.lastErrorValue);
     const message = action === 'takeoff' ? '飞机已确认起飞请求' : '飞机已确认降落请求';
@@ -3138,10 +4394,15 @@ export class AppController {
     throw new Error('目标未持续锁定，未发送拍照请求');
   }
 
-  private async waitAgentPhotoHover(observation: AgentObservation, token: CancellationToken): Promise<void> {
+  private waitAgentPhotoHover(observation: AgentObservation, token: CancellationToken): Promise<void> {
+    return this.waitForReleasedHover((): void => this.ensureAgentPhotoSession(observation, token),
+      '结束跟踪后未确认普通悬停，未发送拍照请求');
+  }
+
+  private async waitForReleasedHover(checkCurrent: () => void, timeoutMessage: string = '结束跟踪后未确认普通悬停'): Promise<void> {
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
-      this.ensureAgentPhotoSession(observation, token);
+      checkCurrent();
       const telemetry = this.session.snapshot().telemetry;
       const task = telemetry.task;
       const manualTask = task !== undefined &&
@@ -3151,7 +4412,7 @@ export class AppController {
         manualTask && telemetry.subject?.tracking !== true) return;
       await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
     }
-    throw new Error('结束跟踪后未确认普通悬停，未发送拍照请求');
+    throw new Error(timeoutMessage);
   }
 
   private applyAgentDollySettings(command: AgentAction, allowHover: boolean = false): void {
@@ -3272,10 +4533,11 @@ export class AppController {
       return { message: agentResult(await this.startNativeWithCapture(token, undefined, videoSequence)) };
     }
     const candidates = observation.frame?.candidates;
-    const target = command.subjectId ?? observation.frame?.currentSubjectId ??
+    const observedTarget = observation.frame?.currentSubjectId ?? observation.confirmedSubjectId;
+    const target = command.subjectId ?? observedTarget ??
       (candidates?.length === 1 ? candidates[0].id : undefined);
     if (target === undefined) throw new Error('请先指定或锁定拍摄主体');
-    if (trackedSubjectId(state.subject) !== observation.frame?.currentSubjectId) throw new Error('锁定状态已变化，请重新发起');
+    if (trackedSubjectId(state.subject) !== observedTarget) throw new Error('锁定状态已变化，请重新发起');
     await this.handoffCompletedNativeTask(observation, token, videoSequence);
     if (kind === 'dolly') this.applyAgentDollySettings(command, true);
     await this.releaseHoverTaskTarget(observation, token);
@@ -3294,7 +4556,11 @@ export class AppController {
   }
 
   async captureVlmFrame(frameDeadlineMs?: number, minCapturedAtMs?: number, checkCurrent?: () => void,
-    keepRaw: boolean = false): Promise<VlmFrame> {
+    keepRaw: boolean = false, allowUnmarked: boolean = false, trackingId?: number,
+    rawObservation: boolean = false): Promise<VlmFrame> {
+    const selection = this.currentCompositionSelection();
+    const compositionAfter = selection?.ready === true ? selection.afterMs : undefined;
+    if (compositionAfter !== undefined) minCapturedAtMs = Math.max(minCapturedAtMs ?? compositionAfter, compositionAfter);
     if (this.vlmFramePending) throw new Error('已有图传取帧请求正在处理');
     if ((this.vlmFrameRetired ?? 0) >= 2) throw new Error('图像处理连续超时，旧请求尚未退出，请重启App后重试');
     if (this.video.snapshot().state !== 'live') {
@@ -3332,7 +4598,7 @@ export class AppController {
       }
     };
     this.vlmFramePending = true;
-    this.log(`图传取帧开始：请求=${owner}，会话=${sessionId}/${sessionGeneration}，总限时=${captureDeadline - startedAt}ms`);
+    if (!rawObservation) this.log(`图传取帧开始：请求=${owner}，会话=${sessionId}/${sessionGeneration}，总限时=${captureDeadline - startedAt}ms`);
     const capture = async (): Promise<VlmFrame> => {
       checkReadback();
       let ticket = nativeVideo.requestFrame();
@@ -3369,8 +4635,13 @@ export class AppController {
         }
         if (frame.rgba.byteLength === 0) throw new Error('设备未提供可读取的解码帧');
         const after = this.session.snapshot().telemetry.subject;
-        const report = closestFrameSubjects(frame.capturedAtMs, before, after);
-        if (report === undefined || report.detectionAt === undefined) {
+        const beforeAt = trackingId === undefined ? before?.detectionAt : before?.trackingAt;
+        const afterAt = trackingId === undefined ? after?.detectionAt : after?.trackingAt;
+        const report = closestFrameSubjects(frame.capturedAtMs,
+          (beforeAt ?? -Infinity) >= (compositionAfter ?? -Infinity) ? before : undefined,
+          (afterAt ?? -Infinity) >= (compositionAfter ?? -Infinity) ? after : undefined, trackingId);
+        const observedAt = trackingId === undefined ? report?.detectionAt : report?.trackingAt;
+        if (!allowUnmarked && observedAt === undefined) {
           this.log(`图传候选配对失败：请求=${owner}，帧时间=${frame.capturedAtMs}，` +
             `取帧前候选时间=${before?.detectionAt ?? '无'}，取帧后候选时间=${after?.detectionAt ?? '无'}，` +
             `前时间差=${before?.detectionAt === undefined ? '无' : Math.abs(frame.capturedAtMs - before.detectionAt)}ms，` +
@@ -3383,7 +4654,10 @@ export class AppController {
         // Copy before marking: the drawn candidate boxes would otherwise pollute any
         // downstream face analysis that asks for the raw frame.
         const rawCopy = keepRaw ? frame.rgba.slice(0) : undefined;
-        markVlmCandidates(frame.rgba, frame.width, frame.height, report.candidates);
+        const candidates = (trackingId === undefined ? report?.candidates : report?.overlay) ?? [];
+        if (!rawObservation && (!allowUnmarked || candidates.length > 0)) {
+          markVlmCandidates(frame.rgba, frame.width, frame.height, candidates);
+        }
         stage = 'pixel-map';
         const pixels = await image.createPixelMap(frame.rgba, { size: { width: frame.width, height: frame.height },
           srcPixelFormat: image.PixelMapFormat.RGBA_8888, pixelFormat: image.PixelMapFormat.RGBA_8888 });
@@ -3392,12 +4666,12 @@ export class AppController {
           stage = 'jpeg-encode';
           const packer = image.createImagePacker();
           try {
-            const jpeg = await packer.packToData(pixels, { format: 'image/jpeg', quality: 85 });
+            const jpeg = await packer.packToData(pixels, { format: 'image/jpeg', quality: rawObservation ? 75 : 85 });
             checkReadback();
             if (frameDeadlineMs !== undefined && Date.now() >= frameDeadlineMs) throw new Error('交接取帧已超时');
             if (this.session.sessionId() !== sessionId || !this.session.isReliableLinkFresh()) throw new Error('取帧期间飞机会话已变化');
             return { jpeg: jpeg, width: frame.width, height: frame.height, sessionId: sessionId,
-              capturedAtMs: frame.capturedAtMs, candidatesObservedAtMs: report.detectionAt, candidates: report.candidates,
+              capturedAtMs: frame.capturedAtMs, candidatesObservedAtMs: observedAt ?? 0, candidates: candidates,
               currentSubjectId: trackedSubjectId(report), rgba: rawCopy };
           } catch (error) {
             failedStage = failedStage ?? stage; throw asError(error);
@@ -3431,7 +4705,7 @@ export class AppController {
     try {
       const result = await Promise.race([work, timeout]);
       checkReadback();
-      this.log(`图传取帧完成：请求=${owner}，耗时=${Date.now() - startedAt}ms`);
+      if (!rawObservation) this.log(`图传取帧完成：请求=${owner}，耗时=${Date.now() - startedAt}ms`);
       return result;
     } catch (error) {
       const detail = asError(error);
@@ -3695,6 +4969,7 @@ export class AppController {
   }
 
   private cancelOperations(): void {
+    this.cancelVisualCapture();
     this.cancelControlIntent();
     this.gimbalControl?.stop('操作取消');
     this.subjectSearchToken?.cancel(); this.subjectSearch?.cancel();
@@ -3736,8 +5011,81 @@ export class AppController {
     this.emit();
   }
 
-  listenForSubjectDescription(ready: () => void, followUp: boolean): Promise<string> {
-    return this.speech.listenOnce(ready, followUp);
+  async listenForSubjectDescription(ready: () => void, followUp: boolean,
+    onPointingSample?: (sample: VoicePointingSample) => void): Promise<string> {
+    if (onPointingSample === undefined) return this.speech.listenOnce(ready, followUp);
+    const frames: VlmFrame[] = [];
+    let timer: number | undefined;
+    let pending: Promise<void> | undefined;
+    let listening = true;
+    let startedAtMs = 0;
+    let sessionGeneration = -1;
+    let sessionId = -1;
+    let decoderEpoch = -1;
+    let controlGeneration = -1;
+    let flightGeneration = -1;
+    const isCurrent = (): boolean => this.session.sessionId() === sessionId && this.agentGeneration === controlGeneration &&
+      this.flight.snapshot().generation === flightGeneration && this.session.snapshot().generation === sessionGeneration;
+    const sample = async (): Promise<void> => {
+      if (!listening || !isCurrent()) return;
+      const epoch = this.video.snapshot().stats.decoderEpoch;
+      if (epoch !== decoderEpoch) {
+        frames.length = 0; decoderEpoch = epoch ?? -1;
+      }
+      try {
+        const task = this.groundDolly.snapshot();
+        const captureAvailable = epoch !== undefined && this.compositionWork === undefined && !this.vlmFramePending &&
+          this.currentCompositionSelection()?.ready !== false && this.pendingAgentAction === undefined &&
+          (this.latestAgentRequestId.length === 0 || this.latestAgentRequestId === this.acceptedAgentRequestId) &&
+          (!task.active || (task.stage === 'confirm' && task.previewOnly === true)) &&
+          this.subjectSearch?.snapshot().active !== true && this.closeupSequence?.snapshot().active !== true;
+        if (captureAvailable) {
+          this.ensureDollyHoverReady();
+          const frame = await this.captureVlmFrame(Date.now() + 500, startedAtMs, (): void => {
+            if (!listening || !isCurrent() || this.video.snapshot().stats.decoderEpoch !== epoch) {
+              throw new Error('语音取帧已结束或画面已变化');
+            }
+          }, false, true);
+          if (listening && isCurrent()) {
+            frames.push(frame);
+            if (frames.length > 9) frames.shift();
+          }
+        }
+      } catch (_) {
+        // A missed sample should never interrupt voice recognition.
+      }
+      if (listening && isCurrent()) timer = setTimeout(tick, 320);
+    };
+    const tick = (): void => { pending = sample(); };
+    try {
+      const text = await this.speech.listenOnce((): void => {
+        ready();
+        if (startedAtMs !== 0) return;
+        startedAtMs = Date.now(); sessionId = this.session.sessionId();
+        sessionGeneration = this.session.snapshot().generation;
+        controlGeneration = this.agentGeneration; flightGeneration = this.flight.snapshot().generation;
+        timer = setTimeout(tick, 0);
+      }, followUp);
+      const finishedAtMs = Date.now();
+      listening = false;
+      if (timer !== undefined) clearTimeout(timer);
+      if (parseDirectStopVoice(text) !== undefined || parseDirectFlightVoice(text) === 'land') return text;
+      await pending;
+      if (spatialPointingMode(normalizeDroneUtterance(text)) !== undefined && isCurrent() &&
+        this.video.snapshot().stats.decoderEpoch === decoderEpoch) {
+        const frame = preferredPointingFrame(frames, startedAtMs, finishedAtMs);
+        if (frame !== undefined) {
+          const alternate = preferredPointingFrame(frames.filter((item: VlmFrame): boolean =>
+            Math.abs(item.capturedAtMs - frame.capturedAtMs) >= 250), startedAtMs, finishedAtMs);
+          onPointingSample({ frame: frame, alternateFrame: alternate, decoderEpoch: decoderEpoch,
+            sessionGeneration: sessionGeneration, controlGeneration: controlGeneration, flightGeneration: flightGeneration });
+        }
+      }
+      return text;
+    } finally {
+      listening = false;
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   async stopSubjectDescription(): Promise<void> { await this.speech.cancelOnce(); }
@@ -3765,7 +5113,7 @@ export class AppController {
     this.connectionEpoch++;
     this.captureMedia.reset();
     this.videoSessionEnabled = false;
-    this.video.setSession('');
+    this.setVideoSession('', true);
     const task = this.nativeTasks.snapshot(); this.cancelOperations();
     try {
       await this.speech.stop(false);
@@ -3774,11 +5122,25 @@ export class AppController {
     }
     this.voice.setEnabled(false);
     this.log('应用进入后台，执行回中/降落保护并断开');
+    await this.stopAutoCompositionBeforeLanding();
     if (task.busy || task.prepared || task.activeOrUnknown) this.recordResult('停止原生任务', await this.nativeTasks.stop());
     await this.flight.foregroundOnlySafetyShutdown();
     await this.wifi.leave();
     this.wifiProgressValue = '后台安全断开完成';
     this.emit();
+  }
+
+  private setVideoSession(identity: string, stopObservation: boolean = false): void {
+    if (stopObservation || identity !== this.videoSessionId) this.orderedVideoInput?.reset();
+    if (stopObservation || (this.videoSessionId.length > 0 && identity !== this.videoSessionId)) {
+      this.cancelVisualCapture();
+      this.vlxFlow.stop();
+      this.mossObservation?.stop();
+    }
+    if (identity === this.videoSessionId) return;
+    this.videoSessionId = identity;
+    this.vlxFlow.resetVideo();
+    this.video.setSession(identity);
   }
 
   private profileChangesAllowed(): boolean {
@@ -3840,8 +5202,9 @@ export class AppController {
   }
 
   private async run<T>(name: string, operation: (token: CancellationToken) => Promise<OperationResult<T>>,
-    rejectWhenBusy: boolean = true): Promise<void> {
-    await this.interruptSubjectSearchForControl();
+    rejectWhenBusy: boolean = true, interruptSubjectSearch: boolean = true): Promise<void> {
+    if (this.visualCaptureSession?.wait !== undefined) this.cancelVisualCapture();
+    if (interruptSubjectSearch) await this.interruptSubjectSearchForControl();
     if ((this.busyValue || (this.connectionAttempt !== undefined && !['连接', '初始化'].includes(name))) && rejectWhenBusy) {
       this.log(`${name}: 已有操作执行中`);
       this.emit();

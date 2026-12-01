@@ -28,11 +28,16 @@ function validCandidate(box: SubjectBox): boolean {
 
 export function manualSubjectCandidates(task: SubjectTaskSnapshot, subject: SubjectSnapshot | undefined,
   preview: VideoPreviewSnapshot, nowMs: number): SubjectBox[] {
-  if (task.stage !== 'confirm' || !task.active || subject?.detectionAt === undefined) return [];
+  return task.stage === 'confirm' && task.active ? freshSubjectCandidates(subject, preview, nowMs) : [];
+}
+
+export function freshSubjectCandidates(subject: SubjectSnapshot | undefined,
+  preview: VideoPreviewSnapshot, nowMs: number): SubjectBox[] {
+  if (subject?.detectionAt === undefined) return [];
   const stats = preview.stats;
   const age = nowMs - subject.detectionAt;
   if (!Number.isFinite(nowMs) || !Number.isSafeInteger(subject.detectionAt) || subject.detectionAt < 0 ||
-    age < 0 || age > 500 || preview.state !== 'live' || !stats.running || stats.waitingForKey ||
+    age < 0 || age > 500 || preview.state !== 'live' || !stats?.running || stats.waitingForKey ||
     stats.recoveryPaused === true || !Number.isFinite(stats.lastRenderedAgeMs) ||
     stats.lastRenderedAgeMs < 0 || stats.lastRenderedAgeMs > 1000 ||
     !Number.isSafeInteger(stats.decoderEpoch) || (stats.decoderEpoch ?? -1) < 0) return [];

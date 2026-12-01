@@ -10,7 +10,7 @@ async function fixture(command,grounded=false){
   const c=Object.create(AppController.prototype),events=[];
   const flags={airborne:!grounded,selected:undefined};
   const boxes=[11,13].map((id,index)=>({id,left:.1+index*.4,top:.1,width:.2,height:.7}));
-  const state=()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+  const state=()=>({generation:1,phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
     flightAgeMs:0,flight:{observedAtMs:Date.now(),airborne:flags.airborne,motorsOn:flags.airborne,
       modeRaw:flags.selected===undefined?6:26},
     taskAgeMs:0,task:{observedAtMs:Date.now(),phaseRaw:0,modeRaw:0,payloadHex:'0000000100'},
@@ -29,6 +29,15 @@ async function fixture(command,grounded=false){
     camera:{snapshot:()=>({operationActive:false,recordingRequested:false})},
     nativeTasks:{snapshot:()=>({busy:false,activeOrUnknown:false}),activeOrUnknown:()=>false,cancel(){}},
     video:{snapshot:()=>({state:'live'})},emit(){},log(message){events.push(message);}});
+  const markCompositionReady=()=>{c.compositionSelection={sessionGeneration:state().generation,
+    flightGeneration:c.flight.snapshot().generation,afterMs:Date.now(),renderedFrames:1,ready:true};};
+  // Native composition and its fresh scan handoff have separate service replays.
+  c.waitForCompositionPeople=async check=>{check();events.push('people');};
+  c.autoComposition={compose:async(_token,_restore,checkOwner)=>{
+    checkOwner?.();events.push('compose');
+    if(flags.compositionFailure)return {ok:false,error:{message:flags.compositionFailure}};
+    markCompositionReady();checkOwner?.();return {ok:true,data:'半身自动构图已完成'};
+  }};
   c.waitForAutomaticSubjectScan=async()=>{events.push('scan');};c.pollAutoSubjectScan=async()=>{};
   c.captureVlmFrame=async()=>({sessionId:10,capturedAtMs:Date.now(),candidatesObservedAtMs:Date.now(),
     jpeg:new ArrayBuffer(1),width:2,height:2,candidates:boxes,currentSubjectId:flags.selected});
@@ -45,7 +54,7 @@ async function fixture(command,grounded=false){
     }else events.push('execute:'+action.action);
     return {message:'已执行 '+action.action};
   };
-  if(!grounded){await c.flight.takeoff(true);events.length=0;}
+  if(!grounded){await c.flight.takeoff(true);markCompositionReady();events.length=0;}
   return {c,events,flags};
 }
 
@@ -69,10 +78,22 @@ for(const action of ['follow','circle']){
     const {c,events}=await fixture({action},true);
     await c.runCloudVoiceRequest('让飞机跟着指定的人拍摄');
     assert.equal(events.filter(e=>e==='takeoff').length,1);assert.equal(c.groundDolly.snapshot().stage,'confirm');
+    assert.deepEqual(events.filter(e=>['takeoff','people','compose','select:13'].includes(e)),
+      ['takeoff','people','compose','select:13']);
     assert.equal(events.some(e=>e.startsWith('execute:')),false);
     await c.confirmSubjectTask();assert.ok(events.includes('execute:'+action));
   });
 }
+
+test('failed ground composition prevents subject selection and execution',async()=>{
+  const {c,events,flags}=await fixture({action:'follow'},true);
+  flags.compositionFailure='本轮构图失败，主体扫描未恢复';
+  await assert.rejects(c.runCloudVoiceRequest('跟随黑衣服男生'),/本轮构图失败/);
+  assert.deepEqual(events.filter(e=>['takeoff','people','compose'].includes(e)),['takeoff','people','compose']);
+  assert.equal(events.includes('cloud:subject_selection'),false);
+  assert.equal(events.some(e=>e.startsWith('select:')||e.startsWith('execute:')),false);
+  assert.equal(c.groundDolly.snapshot().stage,'failed');
+});
 
 test('plain photo bypasses subject confirmation and does not take off',async()=>{
   const {c,events}=await fixture({action:'photo'},true);

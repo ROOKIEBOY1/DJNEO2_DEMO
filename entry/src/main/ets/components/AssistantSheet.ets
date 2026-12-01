@@ -1,6 +1,7 @@
 import { AppRuntime, ConsoleSnapshot } from '../core/domain/AppController';
 import { AssistantConversation, AssistantMessage } from '../core/domain/AssistantConversation';
 import { AgentOutcome } from '../core/domain/AgentAction';
+import { VoicePointingSample } from '../core/domain/SpatialPointing';
 import { AssistantAutoScroll, AssistantScrollContent } from '../core/domain/AssistantAutoScroll';
 import { assistantProgress } from '../core/domain/AssistantProgress';
 import { flightPlanPresentation, taskProgressPresentation, videoResultReady, videoResultPresentation, flightResultMetrics, ResultMetric, subjectTaskSnapshot, subjectConfirmationLabel } from '../core/domain/AssistantFlightPresentation';
@@ -25,6 +26,8 @@ export struct AssistantSheet {
   @Link expanded: boolean;
   conversation: AssistantConversation = new AssistantConversation();
   onClose: () => void = (): void => {};
+  onOpenDroneAlbum: () => void = (): void => {};
+  onOpenPhotoPicker: () => void = (): void => {};
   onSettings: () => void = (): void => {};
   onResizeStart: () => void = (): void => {};
   onResize: (offsetY: number) => void = (_offsetY: number): void => {};
@@ -82,6 +85,7 @@ export struct AssistantSheet {
   }
   aboutToDisappear(): void {
     this.appeared = false; this.stopAutoScroll();
+    this.cancelPendingVisualCapture();
     this.manualSelectionNote = '';
     if (this.timer !== undefined) clearInterval(this.timer);
     this.timer = undefined; this.epoch++;
@@ -155,9 +159,10 @@ export struct AssistantSheet {
     const epoch = ++this.epoch; this.listening = true; this.status = '正在打开麦克风…';
     let registered = false;
     try {
+      let pointingSample: VoicePointingSample | undefined;
       const text = await this.controller.listenForSubjectDescription((): void => {
         if (epoch === this.epoch && this.listening) this.status = '请说话，我在听…';
-      }, false);
+      }, false, (sample: VoicePointingSample): void => { pointingSample = sample; });
       if (epoch !== this.epoch) return;
       this.listening = false; this.beginProcessing(); registered = true;
       this.conversation.submit(text); this.messages = this.conversation.snapshot().messages;
@@ -165,7 +170,7 @@ export struct AssistantSheet {
       const local = await this.controller.executeLocalFlightVoice(text);
       if (epoch !== this.epoch) return;
       if (local !== undefined) { this.status = local.message; return; }
-      const outcome = await this.controller.runCloudVoiceRequest(text);
+      const outcome = await this.controller.runCloudVoiceRequest(text, pointingSample);
       if (epoch !== this.epoch) return;
       this.status = outcome.message;
     } catch (error) {
@@ -213,6 +218,7 @@ export struct AssistantSheet {
     this.controller.land().catch(() => {}); this.status = '正在请求降落…';
   }
   private closeDialogue(): void {
+    this.cancelPendingVisualCapture();
     this.manualSelectionNote = '';
     this.epoch++; this.stopAutoScroll(); this.stopResultPlayback();
     if (this.processing || this.listening) {
@@ -220,6 +226,18 @@ export struct AssistantSheet {
       this.processing = false; this.listening = false; this.status = '已停止本次请求';
     }
     this.expanded = false; this.onClose();
+  }
+  private visualCaptureCancelable(): boolean {
+    const phase = this.state.visualCapture?.phase;
+    return phase === 'waiting';
+  }
+  private cancelPendingVisualCapture(): void {
+    if (this.controller.snapshot().visualCapture !== undefined) this.controller.cancelVisualCapture();
+  }
+  private cancelConditionalCapture(): void {
+    this.controller.cancelVisualCapture();
+    this.state = this.controller.snapshot();
+    this.status = this.state.visualCapture?.message ?? '条件拍摄已取消';
   }
   private resultVisible(): boolean {
     return !this.listening && !this.processing && videoResultReady(this.state);
@@ -315,7 +333,7 @@ export struct AssistantSheet {
       stats.waitingForKey === false && stats.recoveryPaused !== true &&
       Number.isFinite(stats.lastRenderedAgeMs) && stats.lastRenderedAgeMs >= 0 && stats.lastRenderedAgeMs <= 1000 &&
       Number.isSafeInteger(stats.decoderEpoch) && (stats.decoderEpoch ?? -1) >= 0 && task.active;
-    if (freshContext && subject?.tracking === true && candidates.length <= 1) {
+    if (!task.previewOnly && freshContext && subject?.tracking === true && candidates.length <= 1) {
       this.controller.logManualSubjectTap(`decision=refresh reason=tracking_candidates_collapsed eligible=${candidates.length}`);
       await this.requestManualSubjectChange(this.manualSubjectContext(displayed));
       return;
@@ -485,6 +503,20 @@ export struct AssistantSheet {
         }.width('100%')
         Text(assistantProgress(this.state, this.status).detail).fontSize(12).fontColor('#8B949C').lineHeight(19).width('100%')
       }.width('100%').alignItems(HorizontalAlign.Start)
+      if (this.state.visualCapture !== undefined) {
+        Column({ space: 7 }) {
+          Text(this.state.visualCapture?.message ?? '').fontSize(13).fontColor('#6559E8').lineHeight(20).width('100%')
+          if (this.state.visualCapture?.observationInstruction) {
+            Text('小艺提示 · FLOW 观察指令').fontSize(12).fontColor('#6559E8')
+            Text(this.state.visualCapture?.observationInstruction ?? '')
+              .fontSize(13).fontColor('#292D34').lineHeight(20).width('100%')
+          }
+          if (this.visualCaptureCancelable()) {
+            Button('取消条件拍摄').fontSize(12).height(32).fontColor('#6559E8').backgroundColor('#EBE8FF')
+              .onClick(() => this.cancelConditionalCapture())
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(10).backgroundColor('#F3F0FF').borderRadius(10)
+      }
       if (this.state.nativeTask.stopNotice !== undefined) {
         Text(this.state.nativeTask.stopNotice.message).fontSize(13).fontColor('#B54708')
           .lineHeight(20).width('100%').padding(10).backgroundColor('#FFF4E5').borderRadius(10)
@@ -701,7 +733,7 @@ export struct AssistantSheet {
             }
           }, (item: AssistantMessage) => `${item.id}`)
           // Keep one surface outside the changing message list, preserving the decoder across utterances.
-          if (this.messages.length > 0 || this.resultVisible()) this.liveCard()
+          if (this.messages.length > 0 || this.resultVisible() || this.state.visualCapture !== undefined) this.liveCard()
           if (this.messages.length === 0 && this.status.length > 0) Text(this.status).fontSize(11).fontColor('#9696A0').width('100%')
         }.width('100%').padding({ left: 22, right: 22, bottom: 16 }).alignItems(HorizontalAlign.Start)
           .onAreaChange(() => this.scrollAreaChanged())
@@ -715,6 +747,14 @@ export struct AssistantSheet {
         .border({ width: 0.7, color: '#E8FFFFFF' }).shadow({ radius: 16, color: '#14212D3A', offsetY: 3 })
       }
       Column({ space: 6 }) {
+        Row({ space: 8 }) {
+          Button('选图', { type: ButtonType.Normal }).fontSize(13).fontColor('#1E55BA')
+            .height(40).padding({ left: 16, right: 16 }).borderRadius(20).backgroundColor('#E7EFFF')
+            .onClick(() => this.onOpenPhotoPicker())
+          Button('无人机相册', { type: ButtonType.Normal }).fontSize(13).fontColor('#344054')
+            .height(40).padding({ left: 14, right: 14 }).borderRadius(20).backgroundColor('#EDF0F3')
+            .onClick(() => this.onOpenDroneAlbum())
+        }.width('100%').justifyContent(FlexAlign.End)
         Stack() {
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {

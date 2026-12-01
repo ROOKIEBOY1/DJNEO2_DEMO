@@ -4,6 +4,34 @@ const {movieSourceReady}=require('../entry/src/main/ets/core/media/MovieEligibil
 const base={groundDolly:{stage:'idle',message:'',active:false},nativeTask:{activeOrUnknown:false},
   agentMediaKind:'',agentMediaUri:'',agentMediaUris:[],agentVideoResultReady:false,videoCapturePending:false,agentFeedback:'',session:{telemetry:{}}};
 
+test('subject composition hides old capture results and transfer while keeping real composition messages',()=>{
+  const composing={...base,subjectTask:{stage:'composing',active:true,message:'正在准备半身自动构图…'},
+    closeup:{stage:'failed',active:false,message:'上次未完成'},videoCapturePending:true,
+    agentFeedback:'正在从飞机取回第1/2段录像',agentMediaKind:'video',agentMediaUri:'old',
+    agentMediaUris:['old'],agentVideoResultReady:true};
+  for(const autoComposition of [undefined,{stage:'completed',active:false,message:'旧构图已完成'}]){
+    const progress=assistantProgress({...composing,autoComposition});
+    assert.equal(progress.detail,'正在准备半身自动构图…');assert.equal(progress.busy,true);
+    assert.doesNotMatch(progress.title+progress.detail,/取回|已完成|未完成|拍摄运镜/);
+  }
+  for(const [stage,message,want] of [['framing','飞机构图中','正在寻找最佳构图点'],
+    ['restoring_scan','构图已结束，正在恢复主体扫描…','构图已结束，正在恢复主体扫描…']]){
+    const progress=assistantProgress({...composing,autoComposition:{stage,active:true,message}});
+    assert.equal(progress.detail,want);assert.equal(progress.busy,true);
+  }
+  const error='飞机连接已经变化';
+  assert.equal(assistantProgress({...composing,lastError:error},error).detail,error);
+});
+
+test('completed auto composition yields to the next voice request or active subject task',()=>{
+  const composition={...base,lastOperation:'半身自动构图',
+    autoComposition:{stage:'completed',active:false,message:'半身自动构图已完成'}};
+  assert.equal(assistantProgress(composition,'飞机已确认起飞请求').detail,'半身自动构图已完成');
+  assert.equal(assistantProgress(composition,'正在理解你的拍摄需求…').title,'正在理解拍摄需求');
+  const selection={...composition,groundDolly:{stage:'scanning',entry:'hover',active:true}};
+  assert.equal(assistantProgress(selection).title,'正在寻找主体');
+});
+
 test('direct basic movement reports its actual duration instead of stale shooting results',()=>{
   const previous={...base,agentMediaKind:'video',agentMediaUri:'previous',agentMediaUris:['previous'],
     agentVideoResultReady:true,groundDolly:{stage:'shooting',active:false,plan:{action:'dolly_zoom'}}};
@@ -264,4 +292,31 @@ test('subject recording distinguishes fresh recording from an unobserved start a
     agentMediaKind:'video',agentMediaUri:'one',agentMediaUris:['one','two'],agentVideoResultReady:true});
   assert.match(completed.title,/录像已完成/);assert.match(completed.detail,/2段/);assert.equal(completed.busy,false);
   assert.doesNotMatch(completed.title,/飞行任务/);
+});
+
+test('waiting for a visual event owns its prompt without claiming shooting or replaying old results',()=>{
+  for(const oldStage of ['failed','cancelled','completed']){
+    const result=assistantProgress({...base,
+      groundDolly:{stage:'starting',active:true},
+      subjectTask:{stage:'waiting_event',active:true,message:'正在等待约定的画面事件',
+        plan:{action:'dolly_zoom',recipe:'dolly_circle',subjectId:7}},
+      closeup:{active:false,stage:oldStage,message:'上一轮拍摄提示'},
+      nativeTask:{kind:'dolly',activeOrUnknown:true,executionObserved:true},
+      session:{telemetry:{cameraAgeMs:0,camera:{recordingCandidate:true}}},
+      agentMediaKind:'video',agentMediaUri:'old',agentMediaUris:['old'],agentVideoResultReady:true,
+      videoCapturePending:true},'正在理解你的拍摄需求…');
+    assert.equal(result.title,'等待画面事件');assert.match(result.detail,/等待.*画面事件/);
+    assert.equal(result.busy,true);
+    assert.doesNotMatch(result.title+result.detail,/正在拍摄|正在录像|正在取回|已经?完成|飞行任务执行中/);
+  }
+});
+
+test('event-wait presentation preserves current safety errors and confirmed transfer feedback',()=>{
+  const waiting={...base,subjectTask:{stage:'waiting_event',active:true,plan:{action:'dolly_zoom',recipe:'dolly_circle'}}};
+  const error='飞机控制连接已过期';
+  assert.deepEqual(assistantProgress({...waiting,lastError:error},error),{title:'小艺提示',detail:error,busy:false});
+  const transfer=assistantProgress({...waiting,videoCapturePending:true,agentFeedback:'正在从飞机取回第1/2段录像'});
+  assert.match(transfer.title,/取回/);assert.match(transfer.detail,/第1\/2段/);
+  const failed=assistantProgress({...waiting,videoCapturePending:true,agentFeedback:'自动取回未完成：连接中断'});
+  assert.match(failed.title,/未完成/);assert.equal(failed.busy,false);
 });

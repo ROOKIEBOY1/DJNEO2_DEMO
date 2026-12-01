@@ -5,6 +5,7 @@ const {SubjectTaskWorkflow}=require('../entry/src/main/ets/core/domain/SubjectTa
 const {CloseupSequence}=require('../entry/src/main/ets/core/domain/CloseupSequence.ets');
 const {CloseupMediaGroup}=require('../entry/src/main/ets/core/media/CloseupMediaGroup.ets');
 const {FlightCommandService}=require('../entry/src/main/ets/core/domain/FlightCommandService.ets');
+const {assistantProgress}=require('../entry/src/main/ets/core/domain/AssistantProgress.ets');
 
 // Real controller observation/selection, real task workflow and real flight
 // cancellation/finally-centering; only transport, video and cloud are replaced.
@@ -13,7 +14,7 @@ async function fixture({initialIds=[],initialSelected,afterTurnIds=[23],select,f
   const flags={ids:initialIds,selected:initialSelected,turning:false,decoderEpoch:1,releaseAt:undefined};
   const record=(kind,detail={})=>events.push({kind,at:Date.now(),...detail});
   const boxes=()=>flags.ids.map(id=>({id,left:.1,top:.1,width:.2,height:.6}));
-  const state=()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+  const state=()=>({phase:'ready',generation:1,deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
     flightAgeMs:0,flight:{observedAtMs:Date.now(),airborne:true,motorsOn:true,modeRaw:flags.selected===undefined?6:26},
     taskAgeMs:0,task:{observedAtMs:Date.now(),phaseRaw:0,modeRaw:0,payloadHex:'0000000100'},
     cameraAgeMs:0,camera:{observedAtMs:Date.now(),recordingCandidate:false},
@@ -37,6 +38,15 @@ async function fixture({initialIds=[],initialSelected,afterTurnIds=[23],select,f
     video:{snapshot:()=>({state:'live',stats:{decoderEpoch:flags.decoderEpoch,waitingForKey:false}})},
     emit(){},log(message){record('log',{message});}});
   await c.flight.takeoff(true);
+  // The composition cycle is complete before these target-search scenarios begin.
+  c.compositionSelection={sessionGeneration:session.snapshot().generation,
+    flightGeneration:c.flight.snapshot().generation,afterMs:0,ready:true};
+  const prepareComposition=c.prepareSubjectTaskComposition.bind(c);
+  c.prepareSubjectTaskComposition=async checkOwner=>{
+    checkOwner?.();
+    assert.equal(c.currentCompositionSelection()?.ready,true,'the target-search replay requires a current completed composition');
+    return flags.ids.length===0?false:prepareComposition(checkOwner);
+  };
   const move=c.flight.move.bind(c.flight);
   c.flight.move=async(direction,seconds,...rest)=>{record('turn',{direction,seconds});return move(direction,seconds,...rest);};
   c.waitForAutomaticSubjectScan=async()=>{};c.pollAutoSubjectScan=async()=>{};
@@ -74,6 +84,86 @@ async function replay(f,body){
 }
 const turns=f=>f.events.filter(e=>e.kind==='turn');
 const selections=f=>f.events.filter(e=>e.kind==='execute'&&e.command.action==='select_subject');
+
+test('event capture uses a fresh manual pick and waits for the original event without candidate probes',async()=>{
+  const f=await fixture({initialIds:[11]});
+  const {c,flags}=f;
+  c.captureVlmFrame=async()=>assert.fail('event selection uses live candidates without cloud image capture');
+  c.referencePhotos={read:async()=>assert.fail('event selection never loads a reference photo')};
+  c.visualCaptureRelay={url:'ws://127.0.0.1:8765',token:''};
+  c.vlxFlow={snapshot:()=>({phase:'idle'})};
+  let preparedTicket;
+  c.nativeTasks.prepareHover=async(kind,config,_token,reservation)=>{
+    assert.equal(kind,'dolly');assert.equal(config.zoom,3);assert.ok(reservation);
+    assert.equal(flags.selected,undefined);preparedTicket=reservation;return {ok:true,data:true};
+  };
+  c.nativeTasks.discardPreparation=ticket=>{if(ticket===preparedTicket)preparedTicket=undefined;};
+  c.videoSessionEnabled=true;
+  c.initializeCloudVlm=async()=>{c.cloudVlmConfigured=true;};
+  c.requestCloudAgentAction=async observation=>{
+    f.events.push({kind:'cloud',purpose:observation.purpose});
+    assert.equal(observation.purpose,'visual_capture_intent');
+    assert.equal(observation.frame,undefined);
+    return {command:{action:'dolly_zoom',recipe:'dolly_circle',framing:'半身',zoom:3,retreat:true},
+      visualCapture:{condition:'我拿起手机打电话',captureDescription:'给我拍一组特写镜头',
+        observationInstruction:'仅当拍摄主体手持手机贴在耳边时，回复“事件已发生，开始运镜”。',actor:'subject'}};
+  };
+  const preview=c.video.snapshot;
+  c.video.snapshot=()=>{
+    const state=preview();
+    return {...state,stats:{...state.stats,running:true,lastRenderedAgeMs:0}};
+  };
+  c.requestSubjectSelection=async(_token,id,_deadline,isCurrent)=>{
+    assert.equal(isCurrent(),true);
+    flags.selected=id;
+    return {ok:true,value:'主体已锁定'};
+  };
+  let waiting, trigger, startShot;
+  c.waitForVisualCapture=async(owner,command)=>{
+    waiting={owner,command};
+    return new Promise(resolve=>{trigger=resolve;});
+  };
+  c.runCloseupSequence=async(observation,command,reservation)=>{
+    assert.ok(preparedTicket);assert.equal(reservation,preparedTicket);
+    assert.equal(observation.frame,undefined,'命中后使用已锁主体遥测启动，不能再等本地取帧');
+    assert.equal(observation.confirmedSubjectId,command.subjectId);
+    startShot=command;
+    return {message:'开始运镜'};
+  };
+
+  await replay(f,async()=>{
+    const result=await c.runCloudVoiceRequest('当我拿起手机打电话时，给我拍一组特写镜头');
+    const task=c.groundDolly.snapshot();
+    assert.equal(result.confirmationRequired,true);
+    assert.equal(task.stage,'confirm');
+    assert.equal(task.manualSelectionRequired,true);
+    assert.equal(task.subjectId,undefined);
+    assert.equal(turns(f).length,0);
+    assert.equal(selections(f).length,0);
+    assert.deepEqual(f.events.filter(e=>e.kind==='cloud').map(e=>e.purpose),['visual_capture_intent']);
+    assert.equal(waiting,undefined);
+    assert.match(assistantProgress({subjectTask:task,session:c.session.snapshot(),agentFeedback:'',
+      nativeTask:{activeOrUnknown:false},agentMediaKind:'',agentMediaUris:[]}).detail,/点击画面中要拍的人.*开始观察/);
+    await assert.rejects(c.confirmSubjectTask(),/先点击/);
+
+    const pick={subjectId:11,detectionAtMs:Date.now(),decoderEpoch:flags.decoderEpoch,
+      sessionGeneration:c.session.snapshot().generation,flightGeneration:c.flight.snapshot().generation};
+    await assert.rejects(c.reselectSubjectTaskTarget({...pick,detectionAtMs:Date.now()-501}),/过期/);
+    await c.reselectSubjectTaskTarget(pick);
+    assert.equal(c.groundDolly.snapshot().manualSelectionRequired,false);
+    assert.equal(waiting,undefined);
+    assert.match((await c.confirmSubjectTask()).message,/正在连接云端观察/);
+    assert.equal(c.groundDolly.snapshot().stage,'waiting_event');
+    assert.equal(waiting.owner,c.visualCaptureSession);
+    assert.equal(waiting.owner.intent.condition,'我拿起手机打电话');
+    assert.equal(waiting.command.subjectId,11);
+    assert.equal(waiting.command.recipe,'dolly_circle');
+    assert.equal(startShot,undefined);
+    trigger();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(startShot?.subjectId,11);
+  });
+});
 
 test('empty scan turns left for two seconds, settles, selects a new frame and waits for confirmation',async()=>{
   const f=await fixture();

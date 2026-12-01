@@ -20,7 +20,7 @@ function fixture({temporaryCandidate=true,deliverCandidates=true,landAfterScanRe
     trackingAt:selected===undefined?undefined:Date.now(),selectedIdCandidate:selected,
     tracking:selected!==undefined,overlay:selected===undefined?boxes.slice():[fresh],
     scanStateRaw:scanState,scanObservedAt:Date.now()});
-  const state=()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+  const state=()=>({phase:'ready',generation:1,deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
     flightAgeMs:0,flight:{airborne,motorsOn:airborne,modeRaw:mode,observedAtMs:Date.now()},
     taskAgeMs:0,task:{phaseRaw:taskPhase,modeRaw:taskMode,
       payloadHex:taskMode===9?'0500000900':airborne?'0000000102':'0000000100',observedAtMs:Date.now()},
@@ -66,6 +66,16 @@ function fixture({temporaryCandidate=true,deliverCandidates=true,landAfterScanRe
       activeOrUnknown:()=>false,cancel(){}},
     video:{snapshot:()=>({state:'live'})},speech:{isListeningOnce:()=>false},voice:{cancelPending(){}},
     emit(){},log(message){record('log',{message});}});
+  // Composition itself is outside this scan-reset replay; preserve the existing takeoff/scan transport trace.
+  c.compositionSelection={sessionGeneration:session.snapshot().generation,
+    flightGeneration:c.flight.snapshot().generation,afterMs:0,ready:true};
+  const prepareComposition=c.prepareSubjectTaskComposition.bind(c);
+  c.prepareSubjectTaskComposition=async checkOwner=>{
+    checkOwner?.();
+    assert.equal(c.flight.snapshot().takeoffAcknowledged,true,'scan preparation follows the real takeoff acknowledgement');
+    assert.equal(c.currentCompositionSelection()?.ready,true,'scan reset starts with a current completed composition');
+    return boxes.length===0?false:prepareComposition(checkOwner);
+  };
   c.captureVlmFrame=async()=>{
     const report=subject();
     const frame={jpeg:new ArrayBuffer(4),width:2,height:2,sessionId:10,capturedAtMs:Date.now(),

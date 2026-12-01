@@ -213,17 +213,27 @@ export class FaceProbeRunner {
     const region = probeRegion(box, frame.width, frame.height);
     result.boxWidth = region.width;
     result.boxHeight = region.height;
-    const cropped = cropRgba(frame.rgba, frame.width, frame.height, region);
+    let cropped: ProbeFrame;
+    try {
+      cropped = cropRgba(frame.rgba, frame.width, frame.height, region);
+    } catch (error) {
+      logProbeFailure(box.id, 'crop', frame, region, undefined, 1, error);
+      throw error instanceof Error ? error : new Error(String(error));
+    }
     let pixelMap: image.PixelMap | undefined;
+    let stage: string = 'map';
+    let scaleRequested: number = 1;
     try {
       pixelMap = await image.createPixelMap(cropped.rgba, {
         size: { width: cropped.width, height: cropped.height },
         srcPixelFormat: image.PixelMapFormat.RGBA_8888, pixelFormat: image.PixelMapFormat.RGBA_8888 });
       if (cropped.height < MIN_EDGE) {
         const factor = MIN_EDGE / cropped.height;
+        stage = 'scale'; scaleRequested = factor;
         await pixelMap.scale(factor, factor);
         result.upscaled = true;
       }
+      stage = 'detect';
       const detectStarted = Date.now();
       const faces = await faceDetector.detect({ pixelMap: pixelMap });
       result.detectMs = Date.now() - detectStarted;
@@ -237,6 +247,7 @@ export class FaceProbeRunner {
         result.pitch = dominant.pose.pitch;
         result.roll = dominant.pose.roll;
       }
+      stage = 'compare';
       const compareStarted = Date.now();
       const compared = await faceComparator.compareFaces(
         { pixelMap: this.reference as image.PixelMap }, { pixelMap: pixelMap });
@@ -251,6 +262,7 @@ export class FaceProbeRunner {
     } catch (error) {
       result.error = error instanceof Error ? `${error.message}${businessCode(error)}` : String(error);
       hilog.error(0, 'NeoFace', '候选#%{public}d 失败 %{public}s', box.id, result.error);
+      logProbeFailure(box.id, stage, frame, region, cropped, scaleRequested, error);
     } finally {
       try { await pixelMap?.release(); } catch (_) {}
     }
@@ -268,6 +280,33 @@ export class FaceProbeRunner {
 
 function cropRatio(faceWidth: number, boxWidth: number): number {
   return boxWidth > 0 ? Math.round(faceWidth / boxWidth * 1000) / 1000 : 0;
+}
+
+// Metadata only: no pixel bytes, reference label or detected-face information is logged here.
+function logProbeFailure(id: number, stage: string, frame: ProbeFrame, region: ProbeRegion,
+  cropped: ProbeFrame | undefined, scaleRequested: number, error: Object): void {
+  try {
+    const detail = `stage=${stage} frame=${frame.width}x${frame.height} format=RGBA_8888` +
+      ` frameBytes=${frame.rgba.byteLength} crop=${region.width}x${region.height}` +
+      ` cropBytes=${cropped?.rgba.byteLength ?? 'unavailable'} mapRequested=${region.width}x${region.height}` +
+      ` scaleRequested=${scaleRequested} ${probeErrorDetails(error)}`;
+    hilog.error(0, 'NeoFace', '候选#%{public}d 故障诊断 %{public}s', id, detail);
+  } catch (_) {
+    // Diagnostic formatting must never replace the original SDK/crop failure.
+  }
+}
+
+function probeErrorDetails(error: Object): string {
+  if (error === null || error === undefined) return `error=${String(error)}`;
+  const fields = error as Record<string, Object>;
+  const parts: string[] = [];
+  for (const key of ['name', 'code', 'message']) {
+    const value = fields[key];
+    if (typeof value === 'string' || typeof value === 'number') {
+      parts.push(`${key}=${String(value).replace(/[\r\n]/g, ' ').slice(0, 512)}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' ') : `error=${String(error).replace(/[\r\n]/g, ' ').slice(0, 512)}`;
 }
 
 function businessCode(error: Object): string {

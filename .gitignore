@@ -12,6 +12,8 @@
 **/.test
 /.appanalyzer
 /diagnostics/
+/vlx-flow.local.ps1
+/entry/src/main/resources/rawfile/vlx-flow-defaults.json
 /tests/fixtures/video/follow-reordered-pair.assembled.bin
 *.hap
 *.p12

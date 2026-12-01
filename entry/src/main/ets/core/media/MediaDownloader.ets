@@ -5,22 +5,31 @@ import { socket } from '@kit.NetworkKit';
 import { DroneWifiSelection } from '../platform/DroneUdpChannel';
 import { CancellationToken } from '../domain/OperationResult';
 import { MediaEntry } from './MediaDirectory';
+import { embeddedJpegThumbnail } from './DroneAlbumThumbnail';
+import { readDroneVideoCover } from './DroneVideoCover';
+import { decodeDroneVideoCover } from './DroneVideoCoverDecoder';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const HOST: string = '192.168.2.1';
 const MAXIMUM_MEDIA_BYTES: number = 512 * 1024 * 1024;
+const THUMBNAIL_PREFIX_BYTES: number = 64 * 1024;
+const MAXIMUM_HEADER_BYTES: number = 64 * 1024;
 
-interface HttpResponse {
-  status: number;
-  headers: Map<string, string>;
+interface HttpResponse extends ParsedHeader {
   body: Uint8Array;
+}
+
+interface ThumbnailRange {
+  firstByte: number;
+  lastByte: number;
+  originalSize?: number;
 }
 
 export function interruptedMediaTransfer(message: string): Error {
   const error = new Error(message); error.name = 'NeoMediaTransferInterrupted'; return error;
 }
 type BoundMediaRequest = (selection: DroneWifiSelection, target: string, range: string | undefined,
-  token?: CancellationToken) => Promise<HttpResponse>;
+  token?: CancellationToken, thumbnail?: ThumbnailRange) => Promise<HttpResponse>;
 
 export interface MediaDownloadResult {
   path: string;
@@ -33,6 +42,53 @@ export interface MediaDownloadResult {
 export class MediaDownloader {
   private request: BoundMediaRequest;
   constructor(request: BoundMediaRequest = requestBound) { this.request = request; }
+
+  async thumbnail(entry: MediaEntry, selection: DroneWifiSelection,
+    token?: CancellationToken): Promise<Uint8Array | undefined> {
+    checkCancelled(token);
+    validateEntry(entry);
+    try {
+      const target = originalTarget(entry);
+      if (entry.kind === 'video') {
+        return entry.size === undefined ? undefined : await this.videoThumbnail(target, entry.size, selection, token);
+      }
+      const limit: ThumbnailRange = {
+        firstByte: 0,
+        lastByte: Math.min(entry.size ?? THUMBNAIL_PREFIX_BYTES, THUMBNAIL_PREFIX_BYTES) - 1,
+        originalSize: entry.size
+      };
+      const response = await this.request(selection, target, `bytes=0-${limit.lastByte}`, token, limit);
+      checkCancelled(token);
+      if (thumbnailResponseLength(response, limit) === response.body.length) {
+        return embeddedJpegThumbnail(response.body);
+      }
+    } catch (_) {
+      checkCancelled(token);
+    }
+    return undefined;
+  }
+
+  private async videoThumbnail(target: string, size: number, selection: DroneWifiSelection,
+    token?: CancellationToken): Promise<Uint8Array | undefined> {
+    let etag = '';
+    const clip = await readDroneVideoCover(size, async (offset: number, length: number) => {
+      checkCancelled(token);
+      const lastByte = offset + length - 1;
+      const limit: ThumbnailRange = { firstByte: offset, lastByte: lastByte, originalSize: size };
+      const response = await this.request(selection, target, `bytes=${offset}-${lastByte}`, token, limit);
+      checkCancelled(token);
+      if (thumbnailResponseLength(response, limit) !== response.body.length) return undefined;
+      const currentEtag = strongMediaEtag(response);
+      if (etag.length > 0 && currentEtag !== etag) return undefined;
+      etag = currentEtag;
+      return response.body;
+    });
+    checkCancelled(token);
+    if (clip === undefined) return undefined;
+    const thumbnail = await decodeDroneVideoCover(clip, token);
+    checkCancelled(token);
+    return thumbnail;
+  }
 
   private async readRange(selection: DroneWifiSelection, target: string, range: string | undefined,
     token?: CancellationToken): Promise<HttpResponse> {
@@ -57,9 +113,7 @@ export class MediaDownloader {
       throw new Error('Media size was not reliably parsed from the live directory');
     }
     const destination = nextAvailableDestination(outputDirectory, entry.name);
-    const suffix = entry.kind === 'photo' ? '.jpg' : '.mp4';
-    const canonicalPath = entry.path.substring(0, entry.path.length - 4) + suffix;
-    const target = `/v2?storage=1&path=${canonicalPath}`;
+    const target = originalTarget(entry);
     const intervals: number[][] = [];
     if (entry.kind === 'video') {
       const videoSize = entry.size as number;
@@ -94,10 +148,7 @@ export class MediaDownloader {
       } else if (response.headers.has('content-range')) {
         throw new Error('Unexpected Content-Range on whole JPEG');
       }
-      const currentEtag = response.headers.get('etag') ?? '';
-      if (!/^"[^"\r\n]+"$/.test(currentEtag)) {
-        throw new Error('Missing or invalid strong media ETag');
-      }
+      const currentEtag = strongMediaEtag(response);
       if (etag.length > 0 && currentEtag !== etag) {
         throw new Error('Media ETag changed between ranges');
       }
@@ -110,23 +161,37 @@ export class MediaDownloader {
       throw new Error('Downloaded original length does not match the live directory');
     }
     const format = await validateMedia(data, entry.kind);
+    checkCancelled(token);
     const sha256 = await nativeSha256Hex(data);
+    checkCancelled(token);
     if (!fileIo.accessSync(outputDirectory)) fileIo.mkdirSync(outputDirectory, true);
     const temporary = `${destination}.part`;
     const file = fileIo.openSync(temporary,
       fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    let published = false;
     try {
-      fileIo.writeSync(file.fd, data.buffer);
-      fileIo.fsyncSync(file.fd);
+      try {
+        if (fileIo.writeSync(file.fd, data.buffer) !== data.byteLength) {
+          throw new Error('原片写入不完整，请检查手机存储后重试');
+        }
+        fileIo.fsyncSync(file.fd);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      checkCancelled(token);
+      if (fileIo.accessSync(destination)) {
+        throw new Error('Destination appeared during download; refusing to overwrite it');
+      }
+      fileIo.renameSync(temporary, destination);
+      published = true;
     } finally {
-      fileIo.closeSync(file);
+      if (!published) {
+        try {
+          fileIo.unlinkSync(temporary);
+        } catch (_) {
+        }
+      }
     }
-    checkCancelled(token);
-    if (fileIo.accessSync(destination)) {
-      fileIo.unlinkSync(temporary);
-      throw new Error('Destination appeared during download; refusing to overwrite it');
-    }
-    fileIo.renameSync(temporary, destination);
     return {
       path: destination,
       size: data.length,
@@ -138,7 +203,7 @@ export class MediaDownloader {
 }
 
 async function requestBound(selection: DroneWifiSelection, target: string, range: string | undefined,
-  token?: CancellationToken): Promise<HttpResponse> {
+  token?: CancellationToken, thumbnail?: ThumbnailRange): Promise<HttpResponse> {
   const tcp = socket.constructTCPSocketInstance();
   let headerBytes = new Uint8Array(0);
   const bodyChunks: Uint8Array[] = [];
@@ -172,18 +237,32 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
     }
   };
   armIdleTimeout();
+  let cancellationWatch: number | undefined;
+  if (token !== undefined) {
+    cancellationWatch = setInterval(() => {
+      if (token.isCancelled()) {
+        finishError(new Error('Media download was cancelled'));
+      }
+    }, 100);
+  }
 
   tcp.on('message', (info: socket.SocketMessageInfo) => {
     if (completed) {
       return;
     }
-    armIdleTimeout();
+    if (thumbnail === undefined) {
+      armIdleTimeout();
+    }
     let incoming = new Uint8Array(info.message);
     try {
       if (parsedHeader === undefined) {
+        if (thumbnail !== undefined && headerBytes.length + incoming.length >
+          MAXIMUM_HEADER_BYTES + 4 + thumbnail.lastByte - thumbnail.firstByte + 1) {
+          throw new Error('Thumbnail response exceeds size limit');
+        }
         headerBytes = join([headerBytes, incoming]);
         const boundary = findHeaderBoundary(headerBytes);
-        if (boundary >= 0) {
+        if (boundary >= 0 && boundary <= MAXIMUM_HEADER_BYTES) {
           parsedHeader = parseHeader(headerBytes.slice(0, boundary));
           const lengthText = parsedHeader.headers.get('content-length');
           if (lengthText === undefined || !/^[0-9]+$/.test(lengthText)) {
@@ -193,10 +272,13 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
           if (length > MAXIMUM_MEDIA_BYTES) {
             throw new Error('HTTP body exceeds media limit');
           }
+          if (thumbnail !== undefined) {
+            thumbnailResponseLength(parsedHeader, thumbnail);
+          }
           expectedTotal = length;
           incoming = new Uint8Array(headerBytes.slice(boundary + 4));
           headerBytes = new Uint8Array(0);
-        } else if (headerBytes.length > 64 * 1024) {
+        } else if (headerBytes.length > MAXIMUM_HEADER_BYTES) {
           throw new Error('HTTP response header exceeds size limit');
         } else {
           return;
@@ -230,12 +312,15 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
       finishError(interruptedMediaTransfer('TCP connection closed before the complete media response arrived'));
     }
   });
-  try {
+  const sendRequest = async (): Promise<void> => {
     checkCancelled(token);
     const local: socket.NetAddress = { address: selection.localAddress, family: 1, port: 0 };
     await tcp.bind(local);
+    if (completed) return;
     await selection.handle.bindSocket(tcp);
+    if (completed) return;
     await tcp.connect({ address: { address: HOST, family: 1, port: 80 }, timeout: 5000 });
+    if (completed) return;
     let request = `GET ${target} HTTP/1.1\r\nHost: ${HOST}\r\nAccept: */*\r\n` +
       'Content-Type: text/plain\r\nConnection: close\r\n';
     if (range !== undefined) {
@@ -243,9 +328,15 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
     }
     request += '\r\n';
     await tcp.send({ data: request, encoding: 'UTF-8' });
-    return await responsePromise;
+  };
+  try {
+    return await Promise.race([responsePromise, sendRequest().then(() => responsePromise)]);
   } finally {
+    completed = true;
     clearIdleTimeout();
+    if (cancellationWatch !== undefined) {
+      clearInterval(cancellationWatch);
+    }
     tcp.off('message');
     tcp.off('error');
     tcp.off('close');
@@ -259,6 +350,35 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
 interface ParsedHeader {
   status: number;
   headers: Map<string, string>;
+}
+
+function originalTarget(entry: MediaEntry): string {
+  const suffix = entry.kind === 'photo' ? '.jpg' : '.mp4';
+  const canonicalPath = entry.path.substring(0, entry.path.length - 4) + suffix;
+  return `/v2?storage=1&path=${canonicalPath}`;
+}
+
+function thumbnailResponseLength(response: ParsedHeader, range: ThumbnailRange): number {
+  const contentRange = /^bytes ([0-9]+)-([0-9]+)\/([0-9]+)$/.exec(response.headers.get('content-range') ?? '');
+  if (response.status !== 206 || contentRange === null) {
+    throw new Error('Expected a bounded media thumbnail range');
+  }
+  const start = Number.parseInt(contentRange[1], 10);
+  const end = Number.parseInt(contentRange[2], 10);
+  const total = Number.parseInt(contentRange[3], 10);
+  const length = end - start + 1;
+  if (total < 1 || total > MAXIMUM_MEDIA_BYTES || (range.originalSize !== undefined && total !== range.originalSize) ||
+    start !== range.firstByte || length <= 0 || end !== Math.min(total - 1, range.lastByte) ||
+    response.headers.get('content-length') !== `${length}`) {
+    throw new Error('Media thumbnail range does not match the request');
+  }
+  return length;
+}
+
+function strongMediaEtag(response: ParsedHeader): string {
+  const etag = response.headers.get('etag') ?? '';
+  if (!/^"[^"\r\n]+"$/.test(etag)) throw new Error('Missing or invalid strong media ETag');
+  return etag;
 }
 
 function parseHeader(bytes: Uint8Array): ParsedHeader {

@@ -1,10 +1,14 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');
 const output=new Map();
+let digestHook;
+let writeHook;
 global.__neoKits={...global.__neoKits,
   '@kit.CoreFileKit':{fileIo:{OpenMode:{CREATE:1,WRITE_ONLY:2,TRUNC:4},accessSync:p=>output.has(p),mkdirSync(){},
-    openSync:p=>({fd:p}),writeSync:(fd,data)=>output.set(fd,new Uint8Array(data)),fsyncSync(){},closeSync(){},
+    openSync:p=>({fd:p}),writeSync:(fd,data)=>{output.set(fd,new Uint8Array(data));return writeHook?.() ?? data.byteLength;},
+    fsyncSync(){},closeSync(){},
     renameSync:(src,dst)=>{output.set(dst,output.get(src));output.delete(src);},unlinkSync:p=>output.delete(p)}},
-  '@kit.CryptoArchitectureKit':{cryptoFramework:{createMd:()=>({update:async()=>{},digest:async()=>({data:new Uint8Array(32)})})}}};
+  '@kit.CryptoArchitectureKit':{cryptoFramework:{createMd:()=>({update:async()=>{},digest:async()=>{
+    digestHook?.();return {data:new Uint8Array(32)};}})}}};
 delete require.cache[require.resolve('../entry/src/main/ets/core/media/MediaDownloader.ets')];
 const {MediaDownloader,interruptedMediaTransfer}=require('../entry/src/main/ets/core/media/MediaDownloader.ets');
 const {CancellationToken}=require('../entry/src/main/ets/core/domain/OperationResult.ets');
@@ -33,4 +37,45 @@ test('bounded retries, cancellation and integrity failures never publish a parti
   attempts=0;
   await assert.rejects(new MediaDownloader(async(_s,_t,range)=>{attempts++;return response(range,attempts===1?'"one"':'"changed"');}).download(entry,'/out',{}),/ETag changed/);
   assert.equal(attempts,2);assert.equal(output.size,0);
+});
+
+test('cancelling during the original media hash prevents opening a temporary file', async () => {
+  output.clear();
+  const token = new CancellationToken(1);
+  let writes = 0;
+  digestHook = () => token.cancel();
+  writeHook = () => { writes++; };
+  try {
+    const downloader = new MediaDownloader(async (_selection, _target, range) => response(range));
+    await assert.rejects(downloader.download(entry, '/out', {}, token), /cancelled/);
+    assert.equal(writes, 0);
+    assert.equal(output.size, 0);
+  } finally {
+    digestHook = undefined;
+    writeHook = undefined;
+  }
+});
+
+test('an original media write failure removes the temporary file', async () => {
+  output.clear();
+  writeHook = () => { throw new Error('disk full'); };
+  try {
+    const downloader = new MediaDownloader(async (_selection, _target, range) => response(range));
+    await assert.rejects(downloader.download(entry, '/out', {}), /disk full/);
+    assert.equal(output.size, 0);
+  } finally {
+    writeHook = undefined;
+  }
+});
+
+test('a short original media write does not publish a download', async () => {
+  output.clear();
+  writeHook = () => video.byteLength - 1;
+  try {
+    const downloader = new MediaDownloader(async (_selection, _target, range) => response(range));
+    await assert.rejects(downloader.download(entry, '/out', {}), /写入不完整/);
+    assert.equal(output.size, 0);
+  } finally {
+    writeHook = undefined;
+  }
 });

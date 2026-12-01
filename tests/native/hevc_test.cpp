@@ -156,6 +156,46 @@ int main(int argc, char **argv) {
   assert(s.Drain(121).empty());
   assert(s.Feed(picture(1), 121).empty());
   assert(join(s.Feed(picture(3), 121)) == picture(3));
+  // Live preview and relay consume the same pre-decoder stream. The relay
+  // can join mid-session and must still see repeated parameter sets.
+  HevcStream shared(ParameterMode::PreserveInput);
+  assert(join(shared.Feed(f[0], 0)) == f[0]);
+  assert(join(shared.Feed(f[0], 1)) == f[0]);
+  assert(join(shared.Feed(timing, 2)) == timing);
+  assert(!shared.ConfigChanged());
+  shared.Feed(f[1], 3);
+  for (int p = 1; p <= 8; ++p)
+    assert(join(shared.Feed(picture(p), p + 3)) == picture(p));
+  assert(shared.PendingDelayMs(12) == -1);
+  assert(shared.Feed(picture(12), 20).empty());
+  assert(shared.PendingDelayMs(20) == 120);
+  assert(join(shared.Feed(picture(9), 32)) == picture(9));
+  assert(shared.PendingDelayMs(40) == 100);
+  Bytes tenEleven = picture(10);
+  auto eleven = picture(11);
+  tenEleven.insert(tenEleven.end(), eleven.begin(), eleven.end());
+  auto batch = shared.Feed(tenEleven, 51);
+  assert(batch.size() == 3 && batch[0].bytes == picture(10) &&
+         batch[1].bytes == eleven && batch[2].bytes == picture(12));
+  assert(shared.PendingDelayMs(51) == -1);
+  assert(shared.Feed(picture(14), 60).empty());
+  assert(shared.Feed(picture(14), 175).empty());
+  assert(shared.PendingDelayMs(175) == 5);
+  assert(shared.PendingDelayMs(180) == 0);
+  assert(join(shared.Drain(180)) == picture(14));
+  assert(shared.PendingDelayMs(180) == -1);
+  shared.Reset();
+  assert(join(shared.Feed(f[0], 200)) == f[0]);
+  assert(join(shared.Feed(f[0], 201)) == f[0]);
+  // A typical transport payload ends with an access-unit delimiter. It must
+  // not create a second callback and queue entry for every video picture.
+  shared.Feed(f[1], 202);
+  const Bytes delimiter{0, 0, 0, 1, 0x46, 1, 0x50};
+  Bytes delimited = picture(1);
+  delimited.insert(delimited.end(), delimiter.begin(), delimiter.end());
+  auto delivered = shared.Feed(delimited, 203);
+  assert(delivered.size() == 1 && delivered.front().bytes == delimited);
+  assert(join(shared.Feed(delimiter, 204)) == delimiter);
   std::cout << "HEVC fixture, AU split, timing repeats, dimensions, reorder, "
                "wrap, retirement, timeout, bypass, truncation: PASS\n";
 }

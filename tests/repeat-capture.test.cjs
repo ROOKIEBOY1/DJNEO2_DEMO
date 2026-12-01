@@ -25,7 +25,7 @@ function fixture({missedOriginal=false}={}){
       return Uint8Array.of(0);
     },
     initialize:async()=>{events.push(['initialize']);throw Error('unexpected reinitialization');},
-    snapshot:()=>({phase:'ready',deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
+    snapshot:()=>({phase:'ready',generation:1,deviceVerified:true,downlinkAgeMs:0,videoAgeMs:0,telemetry:{
       flightAgeMs:0,flight:{airborne,motorsOn:airborne,modeRaw:selected===undefined?6:26,observedAtMs:observedAt()},
       taskAgeMs:0,task:{phaseRaw:0,modeRaw:0,payloadHex:'0000000100',observedAtMs:observedAt()},
       cameraAgeMs:0,camera:{recordingCandidate:recording,observedAtMs:observedAt()},
@@ -67,6 +67,13 @@ function fixture({missedOriginal=false}={}){
         }
         return {ok:true,data:'started'};
       }}});
+  c.waitForCompositionPeople = async () => {};
+  c.autoComposition = { compose: async (_token, _restore, check) => {
+    check();
+    c.compositionSelection = { sessionGeneration: session.snapshot().generation,
+      flightGeneration: c.flight.snapshot().generation, afterMs: Date.now(), ready: true };
+    return { ok: true, data: '半身自动构图已完成' };
+  } };
   c.connectSelectedAircraft=async()=>{events.push(['connect']);throw Error('unexpected reconnection');};
   c.captureAgentObservation=async()=>{
     const id='repeat-'+(++request);c.latestAgentRequestId=id;

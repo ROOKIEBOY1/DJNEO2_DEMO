@@ -2,21 +2,31 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {AppController}=require('../entry/src/main/ets/core/domain/AppController.ets');
 const {SubjectTaskWorkflow}=require('../entry/src/main/ets/core/domain/SubjectTaskWorkflow.ets');
+const {CancellationToken}=require('../entry/src/main/ets/core/domain/OperationResult.ets');
 
 function fixture(){
   const c=Object.create(AppController.prototype);const calls=[];let airborne=false;let gen=2;let selected;
   const boxes=[{id:11},{id:13}];
   const subject=()=>({candidates:boxes,detectionAt:Date.now(),trackingAt:Date.now(),
     tracking:selected!==undefined,overlay:selected===undefined?boxes:[{id:selected}],selectedIdCandidate:selected});
-  Object.assign(c,{agentGeneration:0,emit(){},log(){},finishAgentObservation(id){calls.push(['finish',id]);},
-    ensureAgentObservation(){},busyValue:false,isOrdinarySubjectHover:()=>true,
+  Object.assign(c,{agentGeneration:0,emit(){},log(){},finishAgentObservation(id){calls.push(['finish',id]);this.acceptedAgentRequestId=id;},
+    ensureAgentObservation(){},busyValue:false,activeOperations:0,lastErrorValue:'',isOrdinarySubjectHover:()=>true,
     // This fixture checks retained task parameters/confirmation. Search motion
     // and the real stable-hover barrier have dedicated Controller replays.
     ensureDollyHoverReady(){},settleSubjectSearch:async()=>Date.now(),
     video:{snapshot:()=>({state:'live'})},groundDolly:new SubjectTaskWorkflow(()=>{}),captureMedia:{hasPending:()=>false},
-    session:{sessionId:()=>10,isReliableLinkFresh:()=>true,snapshot:()=>({phase:'ready',telemetry:{
+    nativeTasks:{snapshot:()=>({busy:false,prepared:false,activeOrUnknown:false})},
+    camera:{snapshot:()=>({operationActive:false,recordingRequested:false})},
+    session:{sessionId:()=>10,isReliableLinkFresh:()=>true,snapshot:()=>({generation:1,phase:'ready',telemetry:{
       flight:{airborne,motorsOn:airborne},flightAgeMs:0,task:{phaseRaw:0,modeRaw:0},subject:subject()}})},
-    flight:{snapshot:()=>({generation:gen})}});
+    flight:{snapshot:()=>({generation:gen}),newCancellationToken:()=>new CancellationToken(gen)}});
+  c.waitForCompositionPeople=async check=>{check();calls.push(['people',gen]);};
+  c.autoComposition={compose:async(_token,_restore,checkOwner)=>{
+    checkOwner?.();calls.push(['compose',gen]);
+    c.compositionSelection={sessionGeneration:c.session.snapshot().generation,flightGeneration:gen,
+      afterMs:Date.now(),renderedFrames:1,ready:true};
+    checkOwner?.();return {ok:true,data:'半身自动构图已完成'};
+  }};
   let request=0;
   c.captureAgentObservation=async()=>{
     c.latestAgentRequestId=`r${++request}`;
@@ -44,6 +54,9 @@ test('controller uses ground intent and airborne VLM selection, then confirms a 
   assert.deepEqual(calls.filter(x=>x[0]==='cloud').map(x=>[x[1],x[2]]),[['ground_dolly_intent',2],['subject_selection',3]]);
   const before=calls.filter(x=>x[0]==='execute');assert.equal(before.length,1);
   assert.equal(before[0][1].action,'select_subject');
+  assert.deepEqual(calls.filter(x=>['takeoff','people','compose','execute'].includes(x[0]))
+    .map(x=>x[0]==='execute'?x[1].action:x[0]),['takeoff','people','compose','select_subject']);
+  assert.equal(calls.find(x=>x[0]==='compose')[1],3,'composition uses the post-takeoff flight generation');
   await c.confirmGroundDolly();
   assert.equal(c.groundDolly.snapshot().stage,'plan');
   assert.equal(calls.filter(x=>x[0]==='execute').length,1);
