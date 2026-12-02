@@ -1,7 +1,7 @@
 import { CancellationToken, ErrorLayer, failure, OperationResult, success } from '../domain/OperationResult';
 import { DroneSession } from '../domain/DroneSession';
 import { DirectoryStream, makeDirectoryRequest, MediaEntry, MediaKind } from './MediaDirectory';
-import { MediaDownloader, MediaDownloadResult } from './MediaDownloader';
+import { MediaDownloader, MediaDownloadResult, PARTIAL_THUMBNAIL_ERROR } from './MediaDownloader';
 
 export class MediaRepository {
   private readonly session: DroneSession;
@@ -134,6 +134,9 @@ export class MediaRepository {
       if (thumbnail !== undefined) return success(thumbnail);
       return failure(ErrorLayer.TASK, 'ALBUM_THUMBNAIL_UNAVAILABLE', '这项素材暂无可用缩略图');
     } catch (error) {
+      if (error instanceof Error && error.name === PARTIAL_THUMBNAIL_ERROR) {
+        return failure(ErrorLayer.TRANSPORT, PARTIAL_THUMBNAIL_ERROR, '缩略图传输中途断开');
+      }
       return failure(ErrorLayer.TASK, 'ALBUM_THUMBNAIL_FAILED', errorMessage(error));
     }
   }

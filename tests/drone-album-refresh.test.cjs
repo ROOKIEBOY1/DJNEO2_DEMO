@@ -13,7 +13,8 @@ const methods = source.slice(source.indexOf('const RECENT_ALBUM_LIMIT'), source.
 const compiled = ts.transpileModule(`${methods}\n}\nreturn DroneAlbum;`, {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText;
-const makeAlbum = new Function('AppRuntime', 'CancellationToken', 'setTimeout', 'clearTimeout', 'Date', 'fileUri', compiled);
+const makeAlbum = new Function('AppRuntime', 'CancellationToken', 'setTimeout', 'clearTimeout', 'Date', 'fileUri',
+  'hilog', compiled);
 
 const photo = { name: 'photo.JPG', path: 'DCIM/DJI_001/photo.JPG', timestamp: '20261130112100', fileId: 1, kind: 'photo' };
 const newPhoto = { name: 'new.JPG', path: 'DCIM/DJI_001/new.JPG', timestamp: '20261130112300', fileId: 3, kind: 'photo' };
@@ -26,6 +27,13 @@ function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
+}
+
+function videoEntries(count) {
+  return Array.from({ length: count }, (_, index) => {
+    const name = 'video' + (index + 1) + '.MP4';
+    return { ...video, name, path: 'DCIM/DJI_001/' + name, fileId: index + 1 };
+  });
 }
 
 function fixture(entries) {
@@ -51,7 +59,7 @@ function fixture(entries) {
   const DroneAlbum = makeAlbum({ controller: () => controller }, CancellationToken, (callback, delay) => {
     timers.set(++timerId, { callback, delay });
     return timerId;
-  }, id => timers.delete(id), { now: () => now }, { getUriFromPath: path => `file://test.app${path}` });
+  }, id => timers.delete(id), { now: () => now }, { getUriFromPath: path => `file://test.app${path}` }, { info() {} });
   return {
     album: new DroneAlbum(), state, lists, thumbnails, saves, timers,
     advance(milliseconds) { now += milliseconds; },
@@ -69,8 +77,6 @@ test('the open list picks up newly published captures and keeps loaded covers th
   assert.equal(f.lists.length, 0);
   f.album.aboutToAppear();
   await flush();
-  f.album.thumbnailVisibilityChanged(photo, true);
-  await flush();
   assert.deepEqual([...f.album.thumbnails.values()], [photo.path]);
 
   f.state.list = async () => ({ ok: false, error: { code: 'ALBUM_LIST_FAILED', message: 'temporary failure' } });
@@ -85,38 +91,189 @@ test('the open list picks up newly published captures and keeps loaded covers th
   f.poll();
   await flush();
   assert.deepEqual(f.album.entries, [newPhoto, photo]);
-  f.album.thumbnailVisibilityChanged(newPhoto, true);
-  await flush();
   assert.deepEqual(f.thumbnails.map(request => request.entry), [photo, newPhoto]);
   assert.deepEqual([...f.album.thumbnails.values()], [photo.path, newPhoto.path]);
   f.album.aboutToDisappear();
   assert.equal(f.timers.size, 0);
 });
 
-test('a changed file size cancels a stale cover and requests the replacement only once its tile is visible', async () => {
+test('a changed file size cancels a stale cover and automatically requests its replacement', async () => {
   const f = fixture([video]);
   const stale = deferred();
   const updated = { ...video, size: 9000 };
   f.state.thumbnail = entry => entry.size === video.size ? stale.promise : Promise.resolve(success('new-cover'));
   f.album.aboutToAppear();
   await flush();
-  f.album.thumbnailVisibilityChanged(video, true);
   assert.equal(f.thumbnails.length, 1);
 
   f.state.list = async () => success([updated]);
   f.poll();
   await flush();
   assert.equal(f.thumbnails[0].token.isCancelled(), true);
-  stale.resolve(success('stale-cover'));
-  await flush();
-  assert.equal(f.album.thumbnails.size, 0);
-  assert.equal(f.thumbnails.length, 1);
-
-  f.album.thumbnailVisibilityChanged(video, true);
-  f.album.thumbnailVisibilityChanged(updated, true);
-  await flush();
   assert.deepEqual(f.thumbnails.map(request => request.entry.size), [4000, 9000]);
   assert.deepEqual([...f.album.thumbnails.values()], ['new-cover']);
+
+  stale.resolve(success('stale-cover'));
+  await flush();
+  assert.equal(f.thumbnails.length, 2);
+  assert.deepEqual([...f.album.thumbnails.values()], ['new-cover']);
+});
+
+test('the full 45-video catalog starts together and publishes each cover as it completes', async () => {
+  const entries = videoEntries(45);
+  const transfers = new Map(entries.map(entry => [entry, deferred()]));
+  const f = fixture(entries);
+  f.state.thumbnail = entry => transfers.get(entry).promise;
+  f.album.aboutToAppear();
+  await flush();
+
+  assert.deepEqual(f.thumbnails.map(request => request.entry), entries);
+  const completed = [];
+  for (const entry of entries.slice().reverse()) {
+    transfers.get(entry).resolve(success(entry.path));
+    completed.push(entry.path);
+    await flush();
+    assert.deepEqual([...f.album.thumbnails.values()], completed);
+    assert.equal(f.thumbnails.length, 45);
+  }
+});
+
+test('a removed catalog entry keeps its cancelled slot until cleanup and cannot publish', async () => {
+  const entries = videoEntries(46);
+  const initial = entries.slice(0, 45);
+  const transfers = new Map(entries.map(entry => [entry, deferred()]));
+  const f = fixture(entries);
+  f.state.thumbnail = entry => transfers.get(entry).promise;
+  f.album.aboutToAppear();
+  await flush();
+  assert.deepEqual(f.album.entries, initial);
+  assert.deepEqual(f.thumbnails.map(request => request.entry), initial);
+
+  const removed = entries[0];
+  f.state.list = async () => success(entries.slice(1));
+  f.poll();
+  await flush();
+  assert.deepEqual(f.album.entries, entries.slice(1));
+  assert.deepEqual(f.thumbnails.map(request => request.entry), initial);
+  assert.equal(f.thumbnails[0].token.isCancelled(), true);
+  assert.equal(f.thumbnails.slice(1).some(request => request.token.isCancelled()), false);
+
+  transfers.get(removed).resolve(success('removed-cover'));
+  await flush();
+  assert.deepEqual(f.thumbnails.map(request => request.entry), entries);
+  assert.equal(f.album.thumbnails.size, 0);
+
+  f.album.aboutToDisappear();
+  assert.equal(f.thumbnails.every(request => request.token.isCancelled()), true);
+  for (const transfer of transfers.values()) transfer.resolve(success('closed-cover'));
+  await flush();
+  assert.equal(f.thumbnails.length, 46);
+  assert.equal(f.album.thumbnails.size, 0);
+});
+
+test('two videos retry repeated failures immediately while the other 43 first requests are still in flight', async () => {
+  const entries = videoEntries(45);
+  const [partial, unavailable] = entries;
+  const f = fixture(entries);
+  const active = new Map();
+  f.state.thumbnail = entry => {
+    assert.equal(active.has(entry), false, 'overlapping attempts for ' + entry.name);
+    assert.ok(active.size < 45);
+    const transfer = deferred();
+    active.set(entry, transfer);
+    return transfer.promise.finally(() => active.delete(entry));
+  };
+  f.album.aboutToAppear();
+  await flush();
+  assert.deepEqual(f.thumbnails.map(request => request.entry), entries);
+
+  for (let round = 1; round <= 3; round++) {
+    active.get(partial).resolve({ ok: false, error: { code: 'ALBUM_THUMBNAIL_PARTIAL' } });
+    active.get(unavailable).resolve({ ok: false, error: { code: 'ALBUM_THUMBNAIL_UNAVAILABLE' } });
+    await flush();
+    assert.equal(f.thumbnails.length, 45 + 2 * round);
+    assert.deepEqual(new Set(f.thumbnails.slice(-2).map(request => request.entry)), new Set([partial, unavailable]));
+    assert.equal(active.size, 45);
+    assert.equal(f.lists.length, 1);
+  }
+
+  active.get(partial).resolve(success(partial.path));
+  active.get(unavailable).resolve(success(unavailable.path));
+  await flush();
+  assert.deepEqual(new Set(f.album.thumbnails.values()), new Set([partial.path, unavailable.path]));
+  for (const [entry, transfer] of active) transfer.resolve(success(entry.path));
+  await flush();
+  assert.equal(f.album.thumbnails.size, 45);
+  assert.equal(f.thumbnails.length, 51);
+});
+
+test('closing the album cancels an immediate retry and ignores its late failure', async () => {
+  const f = fixture([video]);
+  const retry = deferred();
+  f.state.thumbnail = () => f.thumbnails.length === 1
+    ? Promise.resolve({ ok: false, error: { code: 'ALBUM_THUMBNAIL_PARTIAL' } }) : retry.promise;
+  f.album.aboutToAppear();
+  await flush();
+  assert.equal(f.thumbnails.length, 2);
+  f.album.aboutToDisappear();
+  assert.equal(f.thumbnails[1].token.isCancelled(), true);
+  retry.resolve({ ok: false, error: { code: 'ALBUM_THUMBNAIL_PARTIAL' } });
+  await flush();
+  assert.equal(f.thumbnails.length, 2);
+  assert.equal(f.album.thumbnails.size, 0);
+  assert.equal(f.timers.size, 0);
+});
+
+test('detail keeps the selected cover until confirmation cancels it and starts the original immediately', async () => {
+  const entries = [video, photo, newPhoto];
+  const covers = new Map(entries.map(entry => [entry, deferred()]));
+  const original = deferred();
+  const originals = [];
+  const f = fixture(entries);
+  f.state.thumbnail = entry => covers.get(entry).promise;
+  f.state.download = entry => { originals.push(entry); return original.promise; };
+  f.album.aboutToAppear();
+  await flush();
+
+  f.album.openEntry(photo);
+  assert.deepEqual(f.thumbnails.map(request => request.token.isCancelled()), [true, false, true]);
+  const downloading = f.album.download();
+  assert.deepEqual(originals, [photo]);
+  assert.equal(f.thumbnails.every(request => request.token.isCancelled()), true);
+
+  for (const cover of covers.values()) cover.resolve(success('cancelled-cover'));
+  await flush();
+  assert.equal(f.album.thumbnails.size, 0);
+  assert.equal(f.thumbnails.length, 3);
+  original.resolve({ ok: false });
+  await downloading;
+});
+
+test('a late cover from a switched aircraft cancels the other old covers and reloads the catalog', async () => {
+  const f = fixture([photo, video]);
+  const oldPhoto = deferred();
+  const oldVideo = deferred();
+  f.state.thumbnail = entry => {
+    if (entry === photo) return oldPhoto.promise;
+    if (entry === video) return oldVideo.promise;
+    return Promise.resolve(success('current-aircraft-cover'));
+  };
+  f.album.aboutToAppear();
+  await flush();
+
+  f.state.session = { generation: 2, sessionHex: '0x000d', phase: 'ready' };
+  f.state.list = async () => success([newPhoto]);
+  oldPhoto.resolve(success('prior-aircraft-cover'));
+  await flush();
+  assert.equal(f.thumbnails[1].token.isCancelled(), true);
+  assert.equal(f.lists[1].generation(), 2);
+  assert.deepEqual(f.album.entries, [newPhoto]);
+  assert.deepEqual(f.thumbnails.map(request => request.entry), [photo, video, newPhoto]);
+  assert.deepEqual([...f.album.thumbnails.values()], ['current-aircraft-cover']);
+
+  oldVideo.resolve(success('prior-aircraft-video-cover'));
+  await flush();
+  assert.deepEqual([...f.album.thumbnails.values()], ['current-aircraft-cover']);
 });
 
 test('refreshes are sequential and resume only after the detail and its original transfer have closed', async () => {
@@ -151,42 +308,39 @@ test('refreshes are sequential and resume only after the detail and its original
   assert.equal(f.timers.size, 1);
 });
 
-test('an unavailable cover for a visible item retries once and can be retried explicitly again', async () => {
-  const f = fixture([video]);
-  f.state.thumbnail = async () => ({ ok: false, error: { code: 'ALBUM_THUMBNAIL_UNAVAILABLE' } });
-  f.album.aboutToAppear();
-  await flush();
-  f.album.thumbnailVisibilityChanged(video, true);
-  await flush();
-  assert.equal(f.thumbnails.length, 1);
+test('persistent cover failures stop after four attempts and only restart on explicit refresh', async () => {
+  for (const code of ['ALBUM_THUMBNAIL_PARTIAL', 'ALBUM_THUMBNAIL_UNAVAILABLE', 'ALBUM_THUMBNAIL_FAILED', 'EXCEPTION']) {
+    const f = fixture([video]);
+    f.state.thumbnail = async () => {
+      if (f.thumbnails.length > 4) return success('unexpected-retry');
+      if (code === 'EXCEPTION') throw new Error('transfer rejected');
+      return { ok: false, error: { code } };
+    };
+    f.album.aboutToAppear();
+    await flush();
+    assert.equal(f.thumbnails.length, 4, code);
+    assert.equal(f.album.thumbnails.size, 0, code);
 
-  f.advance(4000);
-  f.poll();
-  await flush();
-  assert.equal(f.thumbnails.length, 1);
-  f.advance(4000);
-  f.poll();
-  await flush();
-  assert.equal(f.thumbnails.length, 2);
-  f.advance(60000);
-  f.poll();
-  await flush();
-  assert.equal(f.thumbnails.length, 2);
+    f.advance(60000);
+    f.poll();
+    await flush();
+    assert.equal(f.thumbnails.length, 4, code);
 
-  f.state.thumbnail = async () => success('first-frame');
-  f.album.refresh();
-  await flush();
-  assert.equal(f.thumbnails.length, 3);
-  assert.deepEqual([...f.album.thumbnails.values()], ['first-frame']);
+    f.state.thumbnail = async () => success('first-frame');
+    await f.album.refresh();
+    await flush();
+    assert.equal(f.thumbnails.length, 5, code);
+    assert.deepEqual([...f.album.thumbnails.values()], ['first-frame']);
+    f.album.aboutToDisappear();
+  }
 });
 
 test('an in-flight directory result cannot carry rows or covers into a new aircraft session', async () => {
   const f = fixture([photo]);
   f.album.aboutToAppear();
   await flush();
-  f.album.thumbnailVisibilityChanged(photo, true);
-  await flush();
 
+  assert.deepEqual([...f.album.thumbnails.values()], [photo.path]);
   const priorSession = deferred();
   f.state.list = () => priorSession.promise;
   f.poll();
@@ -200,67 +354,91 @@ test('an in-flight directory result cannot carry rows or covers into a new aircr
   assert.equal(f.lists.length, 3);
   assert.equal(f.lists[2].generation(), 2);
   assert.deepEqual(f.album.entries, [newPhoto]);
-  assert.equal(f.album.thumbnails.size, 0);
+  assert.deepEqual([...f.album.thumbnails.values()], [newPhoto.path]);
   assert.equal(f.timers.size, 1);
 });
 
-test('the selected video retries its own cover after a transient failure while directory refresh stays paused', async () => {
+test('the selected video retries its cover immediately while directory refresh is paused', async () => {
   const f = fixture([video]);
-  f.state.thumbnail = async () => ({ ok: false, error: { code: 'ALBUM_CAMERA_BUSY' } });
+  const first = deferred();
+  f.state.thumbnail = () => first.promise;
   f.album.aboutToAppear();
   await flush();
   f.album.openEntry(video);
+  const failures = { ok: false, error: { code: 'ALBUM_THUMBNAIL_FAILED' } };
+  f.state.thumbnail = async () => f.thumbnails.length < 4 ? failures : success(video.path);
+  first.resolve(failures);
   await flush();
-  assert.equal(f.thumbnails.length, 1);
-  assert.equal(f.timers.values().next().value?.delay, 8000);
-
-  f.advance(8000);
-  f.state.thumbnail = async () => success('first-frame');
-  f.poll();
-  await flush();
+  assert.equal(f.thumbnails.length, 4);
+  assert.deepEqual([...f.album.thumbnails.values()], [video.path]);
   assert.equal(f.lists.length, 1);
-  assert.equal(f.thumbnails.length, 2);
-  assert.deepEqual([...f.album.thumbnails.values()], ['first-frame']);
   assert.equal(f.timers.size, 0);
 });
 
-test('detail honors a grid cover cooldown and stops after the single retry if the error persists', async () => {
-  const f = fixture([video]);
-  f.state.thumbnail = async () => ({ ok: false, error: { code: 'LINK_NOT_FRESH' } });
-  f.album.aboutToAppear();
-  await flush();
-  f.album.thumbnailVisibilityChanged(video, true);
-  await flush();
-  f.advance(2000);
-  f.album.openEntry(video);
-  await flush();
-  assert.equal(f.thumbnails.length, 1);
-  assert.equal(f.timers.values().next().value?.delay, 6000);
-
-  f.advance(6000);
-  f.poll();
-  await flush();
-  assert.equal(f.thumbnails.length, 2);
-  assert.equal(f.timers.size, 0);
-});
-
-test('closing detail, downloading the original and closing the album cancel a pending detail retry', async () => {
-  for (const action of ['backToAlbum', 'download', 'aboutToDisappear']) {
+test('camera and link preconditions can recover when the live directory refresh succeeds', async () => {
+  for (const code of ['ALBUM_CAMERA_BUSY', 'LINK_NOT_FRESH']) {
     const f = fixture([video]);
-    f.state.thumbnail = async () => ({ ok: false, error: { code: 'ALBUM_CAMERA_BUSY' } });
+    f.state.thumbnail = async () => f.thumbnails.length <= 4 ?
+      { ok: false, error: { code } } : success('unexpected-retry');
     f.album.aboutToAppear();
     await flush();
-    f.album.openEntry(video);
-    await flush();
-    const [id] = f.timers.keys();
-    assert.notEqual(id, undefined, action);
+    assert.equal(f.album.thumbnails.size, 0, code);
 
-    f.advance(8000);
-    f.album[action]();
+    f.state.thumbnail = async () => success(video.path);
+    f.advance(4000);
+    f.poll();
     await flush();
-    assert.equal(f.timers.has(id), false, action);
-    assert.equal(f.thumbnails.length, 1, action);
+    assert.deepEqual([...f.album.thumbnails.values()], [video.path], code);
+    f.album.aboutToDisappear();
   }
+});
+
+test('downloading the original cancels an in-flight detail retry', async () => {
+  const f = fixture([video]);
+  const first = deferred();
+  const retry = deferred();
+  const original = deferred();
+  f.state.thumbnail = () => first.promise;
+  f.state.download = () => original.promise;
+  f.album.aboutToAppear();
+  await flush();
+  f.album.openEntry(video);
+  f.state.thumbnail = () => retry.promise;
+  const failure = { ok: false, error: { code: 'ALBUM_THUMBNAIL_PARTIAL' } };
+  first.resolve(failure);
+  await flush();
+  assert.equal(f.thumbnails.length, 2);
+  const downloading = f.album.download();
+  assert.equal(f.thumbnails[1].token.isCancelled(), true);
+  retry.resolve(failure);
+  await flush();
+  assert.equal(f.thumbnails.length, 2);
+  assert.equal(f.timers.size, 0);
+  original.resolve({ ok: false });
+  await downloading;
+});
+
+test('detail rechecks a busy camera and immediately retries an interrupted transfer after recovery', async () => {
+  const f = fixture([video]);
+  const first = deferred();
+  f.state.thumbnail = () => first.promise;
+  f.album.aboutToAppear();
+  await flush();
+  f.album.openEntry(video);
+  first.resolve({ ok: false, error: { code: 'ALBUM_CAMERA_BUSY' } });
+  await flush();
+  assert.equal(f.thumbnails.length, 1);
+  assert.equal(f.timers.values().next().value?.delay, 4000);
+
+  f.state.thumbnail = async () => f.thumbnails.length === 2 ?
+    { ok: false, error: { code: 'ALBUM_THUMBNAIL_PARTIAL' } } : success(video.path);
+  f.advance(4000);
+  f.poll();
+  await flush();
+  assert.equal(f.thumbnails.length, 3);
+  assert.equal(f.lists.length, 1);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual([...f.album.thumbnails.values()], [video.path]);
 });
 
 test('the album picker returns the selected photo or video original after confirmation', async () => {

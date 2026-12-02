@@ -1,11 +1,23 @@
 const INITIAL_BYTES = 512;
+const INDEX_WINDOW_BYTES = 768 * 1024;
+const MINIMUM_INDEX_PADDING_BYTES = 1024 * 1024;
+const NEO_TAIL_WINDOW_BYTES = 16 * 1024;
+const NEO_TERMINAL_FREE_BYTES = 1350044;
+const NEO_MINIMUM_TAIL_FILE_BYTES = 16001016 + NEO_TAIL_WINDOW_BYTES + NEO_TERMINAL_FREE_BYTES;
 const MAXIMUM_BOXES = 16;
 const MAXIMUM_CHILDREN = 64;
 const MAXIMUM_MOOV_BYTES = 1024 * 1024;
 const MAXIMUM_SAMPLE_BYTES = 1024 * 1024;
+const MAXIMUM_EMBEDDED_JPEG_BYTES = 64 * 1024;
+const MP4_JPEG_DATA_TYPE = 13;
 const UINT32_RANGE = 0x100000000;
 
 export type DroneVideoCoverRead = (offset: number, length: number) => Promise<Uint8Array | undefined>;
+
+export interface DroneVideoThumbnail {
+  kind: 'jpeg' | 'clip';
+  bytes: Uint8Array;
+}
 
 interface Mp4Box {
   type: string;
@@ -26,18 +38,43 @@ interface CoverMetadata {
 }
 
 export async function readDroneVideoCover(size: number, read: DroneVideoCoverRead): Promise<Uint8Array | undefined> {
+  const result = await readVideoThumbnail(size, read, false);
+  return result?.bytes;
+}
+
+export async function readDroneVideoThumbnail(size: number,
+  read: DroneVideoCoverRead): Promise<DroneVideoThumbnail | undefined> {
+  return readVideoThumbnail(size, read, true);
+}
+
+async function readVideoThumbnail(size: number, read: DroneVideoCoverRead,
+  preferEmbedded: boolean): Promise<DroneVideoThumbnail | undefined> {
   if (!Number.isSafeInteger(size) || size < 32) return undefined;
   try {
+    if (preferEmbedded && size >= NEO_MINIMUM_TAIL_FILE_BYTES) {
+      const tail = await requireBytes(read, size - NEO_TERMINAL_FREE_BYTES - NEO_TAIL_WINDOW_BYTES,
+        NEO_TAIL_WINDOW_BYTES + 8);
+      const jpeg = readNeoTailThumbnail(viewOf(tail));
+      if (jpeg !== undefined) return { kind: 'jpeg', bytes: jpeg };
+    }
     const prefix = await requireBytes(read, 0, Math.min(INITIAL_BYTES, Math.floor(size / 2)));
+    let indexOffset = size;
+    let indexWindow = new Uint8Array(0);
+    const bufferedBytes = (start: number, length: number): Uint8Array => {
+      if (start < indexOffset) return prefix.subarray(start, start + length);
+      const relativeStart = start - indexOffset;
+      return indexWindow.subarray(relativeStart, relativeStart + length);
+    };
     const media: Mp4Box[] = [];
     let fileType: Uint8Array | undefined;
     let moov: Mp4Box | undefined;
+    let precedingPadding = false;
     let offset = 0;
     let count = 0;
     while (offset < size) {
       if (++count > MAXIMUM_BOXES) return undefined;
       const headerLength = Math.min(16, size - offset);
-      let header = prefix.subarray(offset, offset + headerLength);
+      let header = bufferedBytes(offset, headerLength);
       if (header.length < 8 || (header.length < 16 && viewOf(header).getUint32(0) === 1)) {
         header = await requireBytes(read, offset, headerLength);
       }
@@ -57,24 +94,43 @@ export async function readDroneVideoCover(size: number, read: DroneVideoCoverRea
         moov = box;
       } else if (box.type === 'mdat') {
         media.push(box);
+        // Neo 2 recordings reserve a large padding box before their media and place the index after it.
+        if (media.length === 1 && moov === undefined && precedingPadding && box.end < size) {
+          indexOffset = box.end;
+          indexWindow = await requireBytes(read, indexOffset, Math.min(INDEX_WINDOW_BYTES, size - indexOffset));
+        }
       } else if (box.type === 'moof') {
         return undefined;
       }
+      precedingPadding = (box.type === 'free' || box.type === 'skip') &&
+        box.end - box.payload >= MINIMUM_INDEX_PADDING_BYTES;
       offset = box.end;
     }
     if (fileType === undefined || moov === undefined || media.length === 0) return undefined;
-    const metadata = moov.end <= prefix.length ? prefix.subarray(moov.start, moov.end) :
-      await requireBytes(read, moov.start, moov.end - moov.start);
-    const cover = makeCoverMetadata(viewOf(metadata), fileType.length + 8);
+    const metadataLength = moov.end - moov.start;
+    let metadata = bufferedBytes(moov.start, metadataLength);
+    if (metadata.length < metadataLength) {
+      const cachedLength = moov.start >= indexOffset ? metadata.length : 0;
+      const remainder = await requireBytes(read, moov.start + cachedLength, metadataLength - cachedLength);
+      metadata = cachedLength === 0 ? remainder : joinBytes([metadata, remainder]);
+    }
+    const movie = viewOf(metadata);
+    const movieBox = boxAt(movie, 0, movie.byteLength);
+    if (movieBox.type !== 'moov' || movieBox.end !== movie.byteLength) return undefined;
+    const movieContent = children(movie, movieBox);
+    if (preferEmbedded) {
+      const jpeg = readEmbeddedThumbnail(movie, movieContent);
+      if (jpeg !== undefined) return { kind: 'jpeg', bytes: jpeg };
+    }
+    const cover = makeCoverMetadata(movie, movieContent, fileType.length + 8);
     const sample = cover.sample;
     if (sample.length > MAXIMUM_SAMPLE_BYTES || !media.some((box: Mp4Box) =>
       sample.offset >= box.payload && sample.length <= box.end - sample.offset)) {
       return undefined;
     }
-    const frame = sample.offset + sample.length <= prefix.length ?
-      prefix.subarray(sample.offset, sample.offset + sample.length) :
-      await requireBytes(read, sample.offset, sample.length);
-    return joinBytes([fileType, mp4Box('mdat', frame), cover.movie]);
+    let frame = bufferedBytes(sample.offset, sample.length);
+    if (frame.length < sample.length) frame = await requireBytes(read, sample.offset, sample.length);
+    return { kind: 'clip', bytes: joinBytes([fileType, mp4Box('mdat', frame), cover.movie]) };
   } catch (_) {
     return undefined;
   }
@@ -135,10 +191,78 @@ function requireBox(boxes: Mp4Box[], type: string): Mp4Box {
   return box;
 }
 
-function makeCoverMetadata(view: DataView, newSampleOffset: number): CoverMetadata {
-  const moov = boxAt(view, 0, view.byteLength);
-  if (moov.type !== 'moov' || moov.end !== view.byteLength) throw new Error('Invalid MP4 metadata');
-  const movieContent = children(view, moov);
+function hasSizedBox(view: DataView, start: number, size: number, type: string): boolean {
+  return view.getUint32(start) === size && fourCharacters(view, start + 4) === type;
+}
+
+function readNeoTailThumbnail(view: DataView): Uint8Array | undefined {
+  const terminalFree = NEO_TAIL_WINDOW_BYTES;
+  const meta = terminalFree - 64;
+  const xtra = meta - 211;
+  // These boxes immediately follow the small thumbnail in the observed Neo 2 layout.
+  if (!hasSizedBox(view, terminalFree, NEO_TERMINAL_FREE_BYTES, 'free') ||
+    !hasSizedBox(view, xtra, 211, 'Xtra') || view.getUint32(xtra + 8) !== 203 ||
+    !hasSizedBox(view, meta, 64, 'meta') || !hasSizedBox(view, meta + 8, 32, 'hdlr') ||
+    !hasSizedBox(view, meta + 40, 16, 'keys') || !hasSizedBox(view, meta + 56, 8, 'ilst')) return undefined;
+
+  let dataPayload = -1;
+  for (let offset = 0; offset + 24 <= xtra; offset++) {
+    if (view.getUint32(offset + 4) !== 0x746e616c || view.getUint32(offset) !== xtra - offset ||
+      !hasSizedBox(view, offset + 8, xtra - offset - 8, 'data')) continue;
+    if (dataPayload >= 0) return undefined;
+    dataPayload = offset + 16;
+  }
+  if (dataPayload < 0 || view.getUint32(dataPayload + 4) !== 0) return undefined;
+  const jpeg = embeddedJpeg(view, dataPayload, xtra);
+  return jpeg !== undefined && hasNeoThumbnailDimensions(viewOf(jpeg)) ? jpeg.slice() : undefined;
+}
+
+function hasNeoThumbnailDimensions(view: DataView): boolean {
+  const end = view.byteLength - 2;
+  let offset = 2;
+  while (offset + 4 <= end && view.getUint8(offset++) === 0xff) {
+    while (offset < end && view.getUint8(offset) === 0xff) offset++;
+    if (offset + 3 > end) return false;
+    const marker = view.getUint8(offset++);
+    if (marker < 0xc0 || (marker >= 0xd0 && marker <= 0xda)) return false;
+    const length = view.getUint16(offset);
+    if (length < 2 || length > end - offset) return false;
+    if (marker >= 0xc0 && marker <= 0xc2) {
+      if (length < 8) return false;
+      const components = view.getUint8(offset + 7);
+      return components > 0 && length === 8 + 3 * components && view.getUint8(offset + 2) === 8 &&
+        view.getUint16(offset + 3) === 90 && view.getUint16(offset + 5) === 160;
+    }
+    offset += length;
+  }
+  return false;
+}
+
+function readEmbeddedThumbnail(view: DataView, movieContent: Mp4Box[]): Uint8Array | undefined {
+  try {
+    const userData = requireBox(movieContent, 'udta');
+    const meta = requireBox(children(view, userData), 'meta');
+    if (meta.end - meta.payload < 4 || view.getUint32(meta.payload) !== 0) return undefined;
+    const metaContent: Mp4Box = { type: meta.type, start: meta.start, payload: meta.payload + 4, end: meta.end };
+    const items = requireBox(children(view, metaContent), 'ilst');
+    // Neo 2 stores its small grid JPEG in tnal alongside larger artwork.
+    const thumbnail = requireBox(children(view, items), 'tnal');
+    const data = requireBox(children(view, thumbnail), 'data');
+    return embeddedJpeg(view, data.payload, data.end)?.slice();
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function embeddedJpeg(view: DataView, payload: number, end: number): Uint8Array | undefined {
+  const start = payload + 8;
+  const length = end - start;
+  if (length < 4 || length > MAXIMUM_EMBEDDED_JPEG_BYTES || view.getUint32(payload) !== MP4_JPEG_DATA_TYPE ||
+    view.getUint16(start) !== 0xffd8 || view.getUint16(end - 2) !== 0xffd9) return undefined;
+  return new Uint8Array(view.buffer, view.byteOffset + start, length);
+}
+
+function makeCoverMetadata(view: DataView, movieContent: Mp4Box[], newSampleOffset: number): CoverMetadata {
   const movieHeader = requireBox(movieContent, 'mvhd');
   const movieTimescale = readTimescale(view, movieHeader);
   let cover: CoverMetadata | undefined;

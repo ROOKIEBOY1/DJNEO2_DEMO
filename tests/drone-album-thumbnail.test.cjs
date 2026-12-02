@@ -14,6 +14,12 @@ const downloaderModule = require.resolve(downloaderPath);
 const previousDownloader = require.cache[downloaderModule];
 delete require.cache[downloaderModule];
 const { MediaDownloader } = require(downloaderPath);
+const repositoryModule = require.resolve('../entry/src/main/ets/core/media/MediaRepository.ets');
+const previousRepository = require.cache[repositoryModule];
+delete require.cache[repositoryModule];
+const { MediaRepository } = require(repositoryModule);
+if (previousRepository) require.cache[repositoryModule] = previousRepository;
+else delete require.cache[repositoryModule];
 global.__neoKits = previousKits;
 if (previousDownloader) {
   require.cache[downloaderModule] = previousDownloader;
@@ -131,7 +137,7 @@ test('a video without a live file size skips the cover request', async () => {
   assert.equal(requests, 0);
 });
 
-test('video covers read a bounded range of the live MP4 and reject a full-file response', async () => {
+test('video covers read a bounded tail range of the live MP4 and reject a full-file response', async () => {
   const requests = [];
   const selection = {};
   const largeVideo = { ...video, size: 40 * 1024 * 1024 };
@@ -143,8 +149,36 @@ test('video covers read a bounded range of the live MP4 and reject a full-file r
   assert.equal(requests.length, 1);
   assert.equal(requests[0].wifi, selection);
   assert.equal(requests[0].target, `/v2?storage=1&path=${video.path.replace(/MP4$/, 'mp4')}`);
-  assert.match(requests[0].range, /^bytes=0-\d+$/);
-  assert.ok(requests[0].limit.lastByte < 64 * 1024);
+  const padding = largeVideo.size - 1350044;
+  assert.equal(requests[0].range, `bytes=${padding - 16384}-${padding + 7}`);
+  assert.deepEqual(requests[0].limit, { firstByte: padding - 16384, lastByte: padding + 7,
+    originalSize: largeVideo.size });
+});
+
+test('video preview returns the aircraft JPEG without requesting a video sample', async () => {
+  const box = (type, ...parts) => {
+    const bytes = Buffer.concat([Buffer.alloc(4), Buffer.from(type), ...parts]);
+    bytes.writeUInt32BE(bytes.length, 0);
+    return bytes;
+  };
+  const jpegTypeAndLocale = Buffer.alloc(8);
+  jpegTypeAndLocale.writeUInt32BE(13, 0);
+  const thumbnail = box('tnal', box('data', jpegTypeAndLocale, previewJpeg));
+  const metadata = box('moov', box('udta', box('meta', Buffer.alloc(4), box('ilst', thumbnail))));
+  const prefix = box('ftyp', Buffer.from('isom'), Buffer.alloc(4));
+  const mdat = box('mdat', Buffer.alloc(2048));
+  const mp4 = Buffer.concat([prefix, mdat, metadata]);
+  const index = prefix.length + mdat.length;
+  const reads = [];
+  const downloader = new MediaDownloader(async (_wifi, _target, range) => {
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range).map(Number);
+    reads.push([start, end]);
+    const response = partial(mp4.subarray(start, end + 1), mp4.length, `bytes ${start}-${end}/${mp4.length}`);
+    response.headers.set('etag', '"original"');
+    return response;
+  });
+  assert.deepEqual(await downloader.thumbnail({ ...video, size: mp4.length }, {}), new Uint8Array(previewJpeg));
+  assert.deepEqual(reads, [[0, 511], [index, index + 15], [index, mp4.length - 1]]);
 });
 
 test('video cover stops before reading the full index when a later range is from a different original', async () => {
@@ -169,6 +203,22 @@ test('video cover stops before reading the full index when a later range is from
   assert.equal(reads[1][0], 2048);
 });
 
+test('a video tail miss still requires the same original for the fallback ranges', async () => {
+  const size = 24 * 1024 * 1024;
+  const padding = size - 1350044;
+  const reads = [];
+  const downloader = new MediaDownloader(async (_wifi, _target, range) => {
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range).map(Number);
+    reads.push([start, end]);
+    const body = Buffer.alloc(end - start + 1);
+    const response = partial(body, size, `bytes ${start}-${end}/${size}`);
+    response.headers.set('etag', start === 0 ? '"replaced"' : '"original"');
+    return response;
+  });
+  assert.equal(await downloader.thumbnail({ ...video, size }, {}), undefined);
+  assert.deepEqual(reads, [[padding - 16384, padding + 7], [0, 511]]);
+});
+
 class PreviewSocket extends EventEmitter {
   constructor(onSend) {
     super();
@@ -185,6 +235,29 @@ class PreviewSocket extends EventEmitter {
     this.emit('message', { message: bytes.buffer });
   }
 }
+
+test('a close partway through a valid thumbnail range is distinguishable from an unavailable preview', async () => {
+  const selection = { localAddress: '192.168.2.9', handle: { bindSocket: async () => {} } };
+  const repository = new MediaRepository({ isReliableLinkFresh: () => true, networkSelection: () => selection });
+  for (const entry of [{ ...video, size: 32 * 1024 * 1024 }, { ...photo, size: 65536 }]) {
+    for (const [status, delivered, expectedCode] of [
+      [206, 14182, 'ALBUM_THUMBNAIL_PARTIAL'],
+      [206, 0, 'ALBUM_THUMBNAIL_UNAVAILABLE'],
+      [200, 14182, 'ALBUM_THUMBNAIL_UNAVAILABLE']
+    ]) {
+      nextSocket = new PreviewSocket((tcp, request) => {
+        const [, start, end] = /Range: bytes=(\d+)-(\d+)/.exec(request).map(Number);
+        const header = `HTTP/1.1 ${status} Response\r\nContent-Length: ${end - start + 1}\r\n` +
+          `Content-Range: bytes ${start}-${end}/${entry.size}\r\nETag: "same"\r\n\r\n`;
+        tcp.receive(header + 'x'.repeat(delivered));
+        tcp.emit('close');
+      });
+      const result = await repository.thumbnailEntry(entry, new CancellationToken(1));
+      assert.equal(result.error.code, expectedCode, `${entry.kind} HTTP ${status}, ${delivered} body bytes`);
+      assert.equal(nextSocket.closed, true);
+    }
+  }
+});
 
 test('a server ignoring Range is disconnected as soon as the response header arrives', { timeout: 1000 }, async () => {
   const connection = new PreviewSocket((tcp, request) => {

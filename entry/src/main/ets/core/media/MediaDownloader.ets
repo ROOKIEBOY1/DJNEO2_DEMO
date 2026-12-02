@@ -6,7 +6,7 @@ import { DroneWifiSelection } from '../platform/DroneUdpChannel';
 import { CancellationToken } from '../domain/OperationResult';
 import { MediaEntry } from './MediaDirectory';
 import { embeddedJpegThumbnail } from './DroneAlbumThumbnail';
-import { readDroneVideoCover } from './DroneVideoCover';
+import { readDroneVideoThumbnail } from './DroneVideoCover';
 import { decodeDroneVideoCover } from './DroneVideoCoverDecoder';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
@@ -14,6 +14,7 @@ const HOST: string = '192.168.2.1';
 const MAXIMUM_MEDIA_BYTES: number = 512 * 1024 * 1024;
 const THUMBNAIL_PREFIX_BYTES: number = 64 * 1024;
 const MAXIMUM_HEADER_BYTES: number = 64 * 1024;
+export const PARTIAL_THUMBNAIL_ERROR: string = 'ALBUM_THUMBNAIL_PARTIAL';
 
 interface HttpResponse extends ParsedHeader {
   body: Uint8Array;
@@ -25,11 +26,35 @@ interface ThumbnailRange {
   originalSize?: number;
 }
 
+interface ThumbnailTrace {
+  fileId: number;
+  kind: string;
+  ranges: number;
+  rangeMs: number;
+  decodeMs?: number;
+  firstOffset?: number;
+  etag: string;
+  source: string;
+  result: string;
+}
+
+interface ThumbnailWireTrace {
+  started: number;
+  bound?: number;
+  connected?: number;
+  sent?: number;
+  first?: number;
+  body?: number;
+  status?: number;
+  bytes?: number;
+}
+
 export function interruptedMediaTransfer(message: string): Error {
   const error = new Error(message); error.name = 'NeoMediaTransferInterrupted'; return error;
 }
+
 type BoundMediaRequest = (selection: DroneWifiSelection, target: string, range: string | undefined,
-  token?: CancellationToken, thumbnail?: ThumbnailRange) => Promise<HttpResponse>;
+  token?: CancellationToken, thumbnail?: ThumbnailRange, wire?: ThumbnailWireTrace) => Promise<HttpResponse>;
 
 export interface MediaDownloadResult {
   path: string;
@@ -47,47 +72,110 @@ export class MediaDownloader {
     token?: CancellationToken): Promise<Uint8Array | undefined> {
     checkCancelled(token);
     validateEntry(entry);
+    const started = Date.now();
+    const trace: ThumbnailTrace = { fileId: entry.fileId, kind: entry.kind, ranges: 0, rangeMs: 0,
+      etag: '', source: 'none', result: 'none' };
     try {
       const target = originalTarget(entry);
       if (entry.kind === 'video') {
-        return entry.size === undefined ? undefined : await this.videoThumbnail(target, entry.size, selection, token);
+        if (entry.size === undefined) {
+          trace.result = 'missing-size';
+          return undefined;
+        }
+        return await this.videoThumbnail(target, entry.size, selection, trace, token);
       }
       const limit: ThumbnailRange = {
         firstByte: 0,
         lastByte: Math.min(entry.size ?? THUMBNAIL_PREFIX_BYTES, THUMBNAIL_PREFIX_BYTES) - 1,
         originalSize: entry.size
       };
-      const response = await this.request(selection, target, `bytes=0-${limit.lastByte}`, token, limit);
+      const body = await this.readThumbnailRange(selection, target, limit, trace, token);
       checkCancelled(token);
-      if (thumbnailResponseLength(response, limit) === response.body.length) {
-        return embeddedJpegThumbnail(response.body);
-      }
-    } catch (_) {
+      if (body === undefined) return undefined;
+      trace.source = 'exif';
+      const thumbnail = embeddedJpegThumbnail(body);
+      if (thumbnail !== undefined) trace.result = 'jpeg';
+      return thumbnail;
+    } catch (error) {
+      trace.result = token?.isCancelled() ? 'cancelled' : thumbnailErrorReason(error);
       checkCancelled(token);
+      if (error instanceof Error && error.name === PARTIAL_THUMBNAIL_ERROR) throw error;
+    } finally {
+      albumPerf(`thumbnail id=${trace.fileId} kind=${trace.kind} ranges=${trace.ranges} firstOffset=${trace.firstOffset ?? '-'} ` +
+        `source=${trace.source} result=${trace.result} rangeMs=${trace.rangeMs} decodeMs=${trace.decodeMs ?? '-'} ` +
+        `totalMs=${Date.now() - started}`);
     }
     return undefined;
   }
 
-  private async videoThumbnail(target: string, size: number, selection: DroneWifiSelection,
+  private async videoThumbnail(target: string, size: number, selection: DroneWifiSelection, trace: ThumbnailTrace,
     token?: CancellationToken): Promise<Uint8Array | undefined> {
-    let etag = '';
-    const clip = await readDroneVideoCover(size, async (offset: number, length: number) => {
+    // The MP4 parser returns undefined for an incomplete read as well as for a missing cover.
+    let partialResponse: Error | undefined;
+    const preview = await readDroneVideoThumbnail(size, async (offset: number, length: number) => {
       checkCancelled(token);
-      const lastByte = offset + length - 1;
-      const limit: ThumbnailRange = { firstByte: offset, lastByte: lastByte, originalSize: size };
-      const response = await this.request(selection, target, `bytes=${offset}-${lastByte}`, token, limit);
-      checkCancelled(token);
-      if (thumbnailResponseLength(response, limit) !== response.body.length) return undefined;
-      const currentEtag = strongMediaEtag(response);
-      if (etag.length > 0 && currentEtag !== etag) return undefined;
-      etag = currentEtag;
-      return response.body;
+      const limit: ThumbnailRange = { firstByte: offset, lastByte: offset + length - 1, originalSize: size };
+      try {
+        return await this.readThumbnailRange(selection, target, limit, trace, token);
+      } catch (error) {
+        if (error instanceof Error && error.name === PARTIAL_THUMBNAIL_ERROR) partialResponse = error;
+        return undefined;
+      }
     });
     checkCancelled(token);
-    if (clip === undefined) return undefined;
-    const thumbnail = await decodeDroneVideoCover(clip, token);
+    if (partialResponse !== undefined) throw partialResponse;
+    if (preview === undefined) return undefined;
+    if (preview.kind === 'jpeg') {
+      trace.source = trace.ranges === 1 && (trace.firstOffset ?? 0) > 0 ? 'tail' : 'sparse';
+      trace.result = 'jpeg';
+      return preview.bytes;
+    }
+    trace.source = 'clip';
+    const started = Date.now();
+    const thumbnail = await decodeDroneVideoCover(preview.bytes, token);
+    trace.decodeMs = Date.now() - started;
     checkCancelled(token);
+    if (thumbnail !== undefined) trace.result = 'jpeg';
     return thumbnail;
+  }
+
+  private async readThumbnailRange(selection: DroneWifiSelection, target: string, limit: ThumbnailRange,
+    trace: ThumbnailTrace, token?: CancellationToken): Promise<Uint8Array | undefined> {
+    const ordinal = ++trace.ranges;
+    if (ordinal === 1) trace.firstOffset = limit.firstByte;
+    const wire: ThumbnailWireTrace = { started: Date.now() };
+    let result = 'ok';
+    try {
+      const response = await this.request(selection, target, `bytes=${limit.firstByte}-${limit.lastByte}`,
+        token, limit, wire);
+      wire.status = response.status;
+      wire.bytes = response.body.length;
+      checkCancelled(token);
+      if (thumbnailResponseLength(response, limit) !== response.body.length) {
+        result = 'body-length';
+        return undefined;
+      }
+      if (trace.kind === 'video') {
+        const currentEtag = strongMediaEtag(response);
+        if (trace.etag.length > 0 && currentEtag !== trace.etag) {
+          result = 'etag-changed';
+          return undefined;
+        }
+        trace.etag = currentEtag;
+      }
+      return response.body;
+    } catch (error) {
+      result = token?.isCancelled() ? 'cancelled' : thumbnailErrorReason(error);
+      throw error instanceof Error ? error : new Error('Thumbnail request failed');
+    } finally {
+      const elapsed = Date.now() - wire.started;
+      trace.rangeMs += elapsed;
+      if (result !== 'ok') trace.result = result;
+      albumPerf(`range id=${trace.fileId} kind=${trace.kind} n=${ordinal} offset=${limit.firstByte} ` +
+        `length=${limit.lastByte - limit.firstByte + 1} status=${wire.status ?? '-'} bytes=${wire.bytes ?? '-'} ` +
+        `result=${result} elapsedMs=${elapsed} boundMs=${wire.bound ?? '-'} connectMs=${wire.connected ?? '-'} ` +
+        `sendMs=${wire.sent ?? '-'} firstMs=${wire.first ?? '-'} bodyMs=${wire.body ?? '-'}`);
+    }
   }
 
   private async readRange(selection: DroneWifiSelection, target: string, range: string | undefined,
@@ -203,7 +291,7 @@ export class MediaDownloader {
 }
 
 async function requestBound(selection: DroneWifiSelection, target: string, range: string | undefined,
-  token?: CancellationToken, thumbnail?: ThumbnailRange): Promise<HttpResponse> {
+  token?: CancellationToken, thumbnail?: ThumbnailRange, wire?: ThumbnailWireTrace): Promise<HttpResponse> {
   const tcp = socket.constructTCPSocketInstance();
   let headerBytes = new Uint8Array(0);
   const bodyChunks: Uint8Array[] = [];
@@ -250,6 +338,7 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
     if (completed) {
       return;
     }
+    if (wire !== undefined && wire.first === undefined) wire.first = Date.now() - wire.started;
     if (thumbnail === undefined) {
       armIdleTimeout();
     }
@@ -264,6 +353,7 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
         const boundary = findHeaderBoundary(headerBytes);
         if (boundary >= 0 && boundary <= MAXIMUM_HEADER_BYTES) {
           parsedHeader = parseHeader(headerBytes.slice(0, boundary));
+          if (wire !== undefined) wire.status = parsedHeader.status;
           const lengthText = parsedHeader.headers.get('content-length');
           if (lengthText === undefined || !/^[0-9]+$/.test(lengthText)) {
             throw new Error('HTTP response has no valid Content-Length');
@@ -288,6 +378,7 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
         if (incoming.length > 0) {
           bodyChunks.push(incoming);
           bodyBytes += incoming.length;
+          if (wire !== undefined) wire.bytes = bodyBytes;
         }
         if (bodyBytes > expectedTotal) {
           throw new Error('HTTP response exceeded declared Content-Length');
@@ -295,6 +386,7 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
         if (bodyBytes === expectedTotal) {
           completed = true;
           clearIdleTimeout();
+          if (wire !== undefined) wire.body = Date.now() - wire.started;
           resolveResponse({
             status: parsedHeader.status,
             headers: parsedHeader.headers,
@@ -309,7 +401,11 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
   tcp.on('error', (error: Error) => finishError(interruptedMediaTransfer(error.message)));
   tcp.on('close', () => {
     if (!completed) {
-      finishError(interruptedMediaTransfer('TCP connection closed before the complete media response arrived'));
+      const error = interruptedMediaTransfer('TCP connection closed before the complete media response arrived');
+      if (thumbnail !== undefined && expectedTotal !== undefined && bodyBytes > 0 && bodyBytes < expectedTotal) {
+        error.name = PARTIAL_THUMBNAIL_ERROR;
+      }
+      finishError(error);
     }
   });
   const sendRequest = async (): Promise<void> => {
@@ -319,8 +415,10 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
     if (completed) return;
     await selection.handle.bindSocket(tcp);
     if (completed) return;
+    if (wire !== undefined) wire.bound = Date.now() - wire.started;
     await tcp.connect({ address: { address: HOST, family: 1, port: 80 }, timeout: 5000 });
     if (completed) return;
+    if (wire !== undefined) wire.connected = Date.now() - wire.started;
     let request = `GET ${target} HTTP/1.1\r\nHost: ${HOST}\r\nAccept: */*\r\n` +
       'Content-Type: text/plain\r\nConnection: close\r\n';
     if (range !== undefined) {
@@ -328,6 +426,7 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
     }
     request += '\r\n';
     await tcp.send({ data: request, encoding: 'UTF-8' });
+    if (wire !== undefined) wire.sent = Date.now() - wire.started;
   };
   try {
     return await Promise.race([responsePromise, sendRequest().then(() => responsePromise)]);
@@ -344,6 +443,25 @@ async function requestBound(selection: DroneWifiSelection, target: string, range
       await tcp.close();
     } catch (_) {
     }
+  }
+}
+
+function albumPerf(line: string): void {
+  try { hilog.info(0, 'NeoAlbumPerf', '%{public}s', line); } catch (_) {}
+}
+
+function thumbnailErrorReason(error: Object): string {
+  if (!(error instanceof Error)) return 'request-error';
+  switch (error.message) {
+    case 'Expected a bounded media thumbnail range': return 'http-status-or-content-range';
+    case 'Media thumbnail range does not match the request': return 'content-range-or-length';
+    case 'Missing or invalid strong media ETag': return 'etag-invalid';
+    case 'HTTP response has no valid Content-Length': return 'content-length-invalid';
+    case 'HTTP response exceeded declared Content-Length': return 'body-length';
+    case 'Thumbnail response exceeds size limit': return 'response-size-limit';
+    case 'Media HTTP request timed out after 5 seconds without data': return 'timeout';
+    case 'TCP connection closed before the complete media response arrived': return 'tcp-closed';
+    default: return error.name === 'NeoMediaTransferInterrupted' ? 'tcp-interrupted' : 'request-error';
   }
 }
 

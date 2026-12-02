@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppRuntime } from '../core/domain/AppController';
 import { DroneSessionSnapshot } from '../core/domain/DroneSession';
 import { CancellationToken } from '../core/domain/OperationResult';
@@ -8,11 +9,12 @@ import { MediaDownloadResult } from '../core/media/MediaDownloader';
 
 const RECENT_ALBUM_LIMIT: number = 45;
 const ALBUM_REFRESH_INTERVAL_MS: number = 4000;
-const THUMBNAIL_RETRY_INTERVAL_MS: number = 8000;
+const MAX_THUMBNAIL_REQUESTS: number = 45;
+const MAX_THUMBNAIL_ATTEMPTS: number = 4;
 
 interface ThumbnailRetry {
-  eligibleAt: number;
-  unavailableCount: number;
+  attempts: number;
+  next: 'immediate' | 'checkState' | 'stop';
 }
 
 type DetailThumbnailState = 'available' | 'used' | 'stopped';
@@ -42,17 +44,16 @@ export struct DroneAlbum {
   onPick: (uri: string, kind: MediaKind) => void = (_uri: string, _kind: MediaKind): void => {};
   private controller = AppRuntime.controller();
   private active: boolean = false;
+  private openedAt: number = 0;
   private listToken?: CancellationToken;
   private refreshTimer?: number;
   private refreshRequested: boolean = false;
   private albumSession: string = '';
   private catalogLoaded: boolean = false;
-  private thumbnailToken?: CancellationToken;
-  private thumbnailVersion?: string;
+  private thumbnailRequests: Map<string, CancellationToken> = new Map();
   private detailThumbnailState: DetailThumbnailState = 'stopped';
   private detailThumbnailRetryTimer?: number;
   private downloadToken?: CancellationToken;
-  private visibleEntries: Map<string, MediaEntry> = new Map();
   private thumbnailRetries: Map<string, ThumbnailRetry> = new Map();
   @State entries: MediaEntry[] = [];
   @State thumbnails: Map<string, string> = new Map();
@@ -70,6 +71,8 @@ export struct DroneAlbum {
 
   aboutToAppear(): void {
     this.active = true;
+    this.openedAt = Date.now();
+    hilog.info(0, 'NeoAlbumPerf', '%{public}s', `event=album_open limit=${MAX_THUMBNAIL_REQUESTS}`);
     this.refresh();
   }
 
@@ -132,6 +135,7 @@ export struct DroneAlbum {
     const sessionKey = this.syncAlbumSession(session);
     const token = new CancellationToken(session.generation);
     this.listToken = token;
+    const startedAt = Date.now();
     if (!this.catalogLoaded && (explicit || this.listError.length === 0)) {
       this.loading = true;
       this.listError = '';
@@ -139,6 +143,8 @@ export struct DroneAlbum {
     try {
       const result = await this.controller.listDroneAlbum(token);
       if (!this.acceptCatalogResult(token, sessionKey)) return;
+      hilog.info(0, 'NeoAlbumPerf', '%{public}s', `event=catalog atMs=${Date.now() - this.openedAt} ` +
+        `elapsedMs=${Date.now() - startedAt} entries=${result.data?.length ?? 0} ok=${result.ok}`);
       if (result.ok && result.data !== undefined) {
         this.updateEntries(result.data.slice(0, RECENT_ALBUM_LIMIT));
         this.catalogLoaded = true;
@@ -161,12 +167,15 @@ export struct DroneAlbum {
             this.refresh(false);
           }, ALBUM_REFRESH_INTERVAL_MS);
         }
-        this.loadNextThumbnail();
+        this.loadThumbnails();
       }
     }
   }
 
   private updateEntries(entries: MediaEntry[]): void {
+    this.thumbnailRetries.forEach((retry: ThumbnailRetry, key: string) => {
+      if (retry.next === 'checkState') this.thumbnailRetries.delete(key);
+    });
     if (entries.length === this.entries.length && entries.every((entry: MediaEntry, index: number) =>
       mediaVersion(entry) === mediaVersion(this.entries[index]))) return;
     const versions = new Set(entries.map((entry: MediaEntry) => mediaVersion(entry)));
@@ -175,18 +184,22 @@ export struct DroneAlbum {
     this.thumbnailRetries.forEach((_retry: ThumbnailRetry, key: string) => {
       if (!versions.has(key)) this.thumbnailRetries.delete(key);
     });
-    this.visibleEntries.forEach((_entry: MediaEntry, key: string) => {
-      if (!versions.has(key)) this.visibleEntries.delete(key);
+    this.thumbnailRequests.forEach((token: CancellationToken, key: string) => {
+      if (!versions.has(key)) token.cancel();
     });
-    if (this.thumbnailVersion !== undefined && !versions.has(this.thumbnailVersion)) this.thumbnailToken?.cancel();
     if (thumbnails.size !== this.thumbnails.size) this.thumbnails = thumbnails;
     this.entries = entries;
   }
 
   private stopThumbnails(): void {
     this.stopDetailThumbnailRetry();
-    this.visibleEntries.clear();
-    this.thumbnailToken?.cancel();
+    this.cancelThumbnails();
+  }
+
+  private cancelThumbnails(keepVersion?: string): void {
+    this.thumbnailRequests.forEach((token: CancellationToken, key: string) => {
+      if (key !== keepVersion) token.cancel();
+    });
   }
 
   private stopDetailThumbnailRetry(): void {
@@ -195,87 +208,114 @@ export struct DroneAlbum {
     this.detailThumbnailState = 'stopped';
   }
 
-  private thumbnailVisibilityChanged(entry: MediaEntry, visible: boolean): void {
-    if (!this.listVisible()) return;
-    const key = mediaVersion(entry);
-    if (!visible) {
-      this.visibleEntries.delete(key);
-      if (this.thumbnailVersion === key) this.thumbnailToken?.cancel();
-      return;
-    }
-    if (this.entries.some((item: MediaEntry) => mediaVersion(item) === key)) {
-      this.visibleEntries.set(key, entry);
-      this.loadNextThumbnail();
-    }
-  }
-
-  private needsThumbnail(entry: MediaEntry): boolean {
-    const key = mediaVersion(entry);
-    return !this.thumbnails.has(key) && (this.thumbnailRetries.get(key)?.eligibleAt ?? 0) <= Date.now();
-  }
-
-  private delayThumbnailRetry(key: string, unavailable: boolean): void {
-    const unavailableCount = (this.thumbnailRetries.get(key)?.unavailableCount ?? 0) + (unavailable ? 1 : 0);
-    const eligibleAt = unavailableCount >= 2 ? Infinity : Date.now() + THUMBNAIL_RETRY_INTERVAL_MS;
-    this.thumbnailRetries.set(key, { eligibleAt: eligibleAt, unavailableCount: unavailableCount });
-  }
-
-  private scheduleDetailThumbnailRetry(key: string): void {
-    const eligibleAt = this.thumbnailRetries.get(key)?.eligibleAt;
-    if (this.detailThumbnailState !== 'available' || eligibleAt === undefined || !Number.isFinite(eligibleAt)) return;
+  private scheduleDetailStateCheck(key: string): void {
+    if (this.detailThumbnailState !== 'available') return;
     const timer = setTimeout(() => {
       if (this.detailThumbnailRetryTimer !== timer) return;
       this.detailThumbnailRetryTimer = undefined;
       this.detailThumbnailState = 'used';
-      if (this.selected !== undefined && mediaVersion(this.selected) === key) this.loadNextThumbnail();
-    }, Math.max(1, eligibleAt - Date.now()));
+      if (this.selected !== undefined && mediaVersion(this.selected) === key && this.thumbnailRetries.get(key)?.next === 'checkState') {
+        this.thumbnailRetries.delete(key);
+        this.loadThumbnails();
+      }
+    }, ALBUM_REFRESH_INTERVAL_MS);
     this.detailThumbnailRetryTimer = timer;
   }
 
-  private async loadNextThumbnail(): Promise<void> {
-    if (!this.active || this.loading || this.thumbnailToken !== undefined || this.downloadToken !== undefined ||
-      this.downloaded !== undefined) return;
+  private thumbnailSessionIsCurrent(session: DroneSessionSnapshot): boolean {
+    const previous = this.albumSession;
+    if (this.syncAlbumSession(session) === previous) return true;
+    if (this.listVisible()) this.refresh(false);
+    return false;
+  }
+
+  private loadThumbnails(): void {
+    if (!this.active || !this.catalogLoaded || this.loading || this.downloadToken !== undefined ||
+      this.downloaded !== undefined || this.thumbnailRequests.size >= MAX_THUMBNAIL_REQUESTS) return;
     const selected = this.selected;
     if (selected !== undefined &&
       (this.detailThumbnailState === 'stopped' || this.detailThumbnailRetryTimer !== undefined)) return;
-    const entry = selected ?? Array.from(this.visibleEntries.values()).find((item: MediaEntry) =>
-      this.needsThumbnail(item));
-    if (entry === undefined) return;
-    const key = mediaVersion(entry);
-    if (!this.needsThumbnail(entry)) {
-      if (selected !== undefined) this.scheduleDetailThumbnailRetry(key);
-      return;
+    const candidates = selected === undefined ? this.entries : [selected];
+    let generation: number | undefined;
+    for (const entry of candidates) {
+      if (this.thumbnailRequests.size >= MAX_THUMBNAIL_REQUESTS) return;
+      const key = mediaVersion(entry);
+      if (this.thumbnailRequests.has(key) || this.thumbnails.has(key)) continue;
+      const previous = this.thumbnailRetries.get(key);
+      if (previous !== undefined && previous.next !== 'immediate') {
+        if (selected !== undefined && previous.next === 'checkState') this.scheduleDetailStateCheck(key);
+        continue;
+      }
+      if (generation === undefined) {
+        const session = this.controller.snapshot().session;
+        if (!this.thumbnailSessionIsCurrent(session)) return;
+        generation = session.generation;
+      }
+      this.loadThumbnail(entry, key, new CancellationToken(generation));
     }
-    const token = this.newToken();
-    this.thumbnailToken = token;
-    this.thumbnailVersion = key;
+  }
+
+  private async loadThumbnail(entry: MediaEntry, key: string, token: CancellationToken): Promise<void> {
+    this.thumbnailRequests.set(key, token);
+    const startedAt = Date.now();
+    const attempts = (this.thumbnailRetries.get(key)?.attempts ?? 0) + 1;
+    const attempt = `id=${entry.fileId} kind=${entry.kind} size=${entry.size ?? 0} retry=${attempts > 1} ` +
+      `attempt=${attempts} startedMs=${startedAt - this.openedAt} active=${this.thumbnailRequests.size}`;
     try {
       const result = await this.controller.droneAlbumThumbnail(entry, token);
-      if (token.isCancelled()) return;
+      if (token.isCancelled() || !this.thumbnailSessionIsCurrent(this.controller.snapshot().session)) return;
       if (result.ok && result.data !== undefined) {
         this.thumbnailRetries.delete(key);
         const thumbnails = new Map(this.thumbnails);
         thumbnails.set(key, result.data);
         this.thumbnails = thumbnails;
+        hilog.info(0, 'NeoAlbumPerf', '%{public}s', `event=publish ${attempt} elapsedMs=${Date.now() - startedAt}`);
       } else {
-        this.delayThumbnailRetry(key, result.error?.code === 'ALBUM_THUMBNAIL_UNAVAILABLE');
+        this.recordThumbnailFailure(key, attempts, result.error?.code ?? 'NO_RESULT', attempt, startedAt);
       }
     } catch (_) {
-      if (!token.isCancelled()) this.delayThumbnailRetry(key, false);
+      if (!token.isCancelled() && this.thumbnailSessionIsCurrent(this.controller.snapshot().session)) {
+        this.recordThumbnailFailure(key, attempts, 'EXCEPTION', attempt, startedAt);
+      }
     } finally {
-      this.thumbnailToken = undefined;
-      this.thumbnailVersion = undefined;
-      this.loadNextThumbnail();
+      this.thumbnailRequests.delete(key);
+      this.loadThumbnails();
     }
+  }
+
+  private recordThumbnailFailure(key: string, attempts: number, code: string,
+    attempt: string, startedAt: number): void {
+    const retry: ThumbnailRetry = { attempts, next: attempts < MAX_THUMBNAIL_ATTEMPTS ? 'immediate' : 'stop' };
+    switch (code) {
+      case 'ALBUM_CAMERA_BUSY':
+      case 'LINK_NOT_FRESH':
+      case 'AIRCRAFT_NETWORK_MISSING':
+      case 'ALBUM_SESSION_CHANGED':
+      case 'ALBUM_ENTRY_MISSING':
+        retry.next = 'checkState';
+        break;
+      case 'ALBUM_CANCELLED':
+        retry.next = 'stop';
+        break;
+    }
+    this.thumbnailRetries.set(key, retry);
+    hilog.info(0, 'NeoAlbumPerf', '%{public}s', `event=thumb_fail ${attempt} elapsedMs=${Date.now() - startedAt} ` +
+      `code=${code} next=${retry.next}`);
   }
 
   private discardThumbnail(entry: MediaEntry): void {
     const key = mediaVersion(entry);
     if (!this.thumbnails.has(key)) return;
-    this.thumbnailRetries.set(key, { eligibleAt: Infinity, unavailableCount: 0 });
+    this.thumbnailRetries.set(key, { attempts: 0, next: 'stop' });
     const thumbnails = new Map(this.thumbnails);
     thumbnails.delete(key);
     this.thumbnails = thumbnails;
+    hilog.info(0, 'NeoAlbumPerf', '%{public}s', `event=image_error id=${entry.fileId} atMs=${Date.now() - this.openedAt}`);
+  }
+
+  private thumbnailRendered(entry: MediaEntry): void {
+    hilog.info(0, 'NeoAlbumPerf', '%{public}s',
+      `event=image_ready id=${entry.fileId} kind=${entry.kind} atMs=${Date.now() - this.openedAt}`);
   }
 
   private openEntry(entry: MediaEntry): void {
@@ -283,10 +323,11 @@ export struct DroneAlbum {
     this.selected = entry;
     this.detailThumbnailState = 'available';
     this.stopListRefresh();
-    this.visibleEntries.clear();
-    if (this.thumbnailVersion !== mediaVersion(entry)) this.thumbnailToken?.cancel();
+    const key = mediaVersion(entry);
+    this.cancelThumbnails(key);
+    if (this.thumbnailRetries.get(key)?.next === 'checkState') this.thumbnailRetries.delete(key);
     this.detailOpen = true;
-    this.loadNextThumbnail();
+    this.loadThumbnails();
   }
 
   private detailVisibilityChanged(): void {
@@ -322,7 +363,7 @@ export struct DroneAlbum {
       return;
     }
     this.stopDetailThumbnailRetry();
-    this.thumbnailToken?.cancel();
+    this.cancelThumbnails();
     const pickMode = this.pickMode;
     const token = this.newToken();
     this.downloadToken = token;
@@ -351,7 +392,7 @@ export struct DroneAlbum {
         if (token.isCancelled()) this.downloadNote = '下载已取消';
       }
       if (this.listVisible()) this.refresh(false);
-      else this.loadNextThumbnail();
+      else this.loadThumbnails();
     }
   }
 
@@ -389,6 +430,7 @@ export struct DroneAlbum {
       Stack() {
         if (this.thumbnails.has(mediaVersion(entry))) {
           Image(this.thumbnails.get(mediaVersion(entry)) ?? '').width('100%').height('100%').objectFit(ImageFit.Cover)
+            .onComplete(() => this.thumbnailRendered(entry))
             .onError(() => this.discardThumbnail(entry)).accessibilityLevel('no')
         } else {
           this.thumbnailPlaceholder(entry)
@@ -416,9 +458,7 @@ export struct DroneAlbum {
         ForEach(this.entries, (entry: MediaEntry) => {
           GridItem() {
             this.tile(entry)
-          }.onVisibleAreaChange([0], (_isExpanding: boolean, ratio: number) => {
-            this.thumbnailVisibilityChanged(entry, ratio > 0);
-          })
+          }
         }, (entry: MediaEntry) => mediaVersion(entry))
       }.columnsTemplate('1fr 1fr 1fr').columnsGap(10).rowsGap(14)
         .width('100%').layoutWeight(1).padding({ top: 12, left: 16, right: 16, bottom: 12 })
